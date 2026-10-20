@@ -87,6 +87,19 @@ describe("architecture analyzer", () => {
     expect(ids).toContain("ARCH-HOOK-SIZE");
   });
 
+  it("preserves qualified useState calls and ignores non-executable lookalikes", () => {
+    const path = "src/Widget.tsx";
+    expect(analyzeRepositoryFiles([{ path, text: overview + "React.useState(0);".repeat(5) }]).violations).toEqual([
+      { ruleId: "ARCH-COMPONENT-STATE", severity: "error", path, message: "components have fewer than five direct useState calls" }
+    ]);
+    for (const lookalike of [
+      "// React.useState(0);",
+      "/* React.useState(0); */",
+      'const text = "React.useState(0);";',
+      'const text = `React.useState(0);`;'
+    ]) expect(analyzeRepositoryFiles([{ path, text: overview + "React.useState(0);".repeat(4) + "\n" + lookalike }]).violations).toEqual([]);
+  });
+
   it("publishes the full stable rule catalog and deterministic finding order", () => {
     expect(architectureRules.map(({ id }) => id)).toEqual([
       "ARCH-MODULE-NAME", "ARCH-MODULE-DOMAIN", "ARCH-MODULE-APPLICATION", "ARCH-MODULE-INFRASTRUCTURE", "ARCH-MODULE-API", "ARCH-MODULE-README", "ARCH-MODULE-ROOT-BARREL", "ARCH-DOMAIN-TYPES", "ARCH-API-COMPOSITION", "ARCH-MODULE-TESTS", "ARCH-MODULE-TEST-FAKES", "ARCH-DOMAIN-DEPENDENCY", "ARCH-APPLICATION-DEPENDENCY", "ARCH-CROSS-MODULE-DEEP-IMPORT", "ARCH-INFRASTRUCTURE-ROOT-EXPORT", "ARCH-IO-PLACEMENT", "ARCH-FILEOVERVIEW", "ARCH-NO-EXPLICIT-ANY", "ARCH-UNSCOPED-TYPESCRIPT", "ARCH-DOMAIN-ENTITY-PLACEMENT", "ARCH-COMPONENT-SIZE", "ARCH-HOOK-SIZE", "ARCH-COMPONENT-STATE"
