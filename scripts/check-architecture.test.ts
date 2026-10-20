@@ -19,6 +19,22 @@ const completeModule = (name: string, extras: Array<{ path: string; text: string
 ];
 
 describe("architecture analyzer", () => {
+  it("ignores import-looking comments and strings but checks real syntax", () => {
+    const path = "src/modules/runtime/domain/syntax.ts";
+    for (const text of [
+      '// import { x } from "../infrastructure/index";',
+      `const text = 'import { x } from "../infrastructure/index";';`,
+      'const text = `export * from "../infrastructure/index";`;'
+    ]) expect(analyzeRepositoryFiles(completeModule("runtime", [{ path, text: overview + text }])).violations).toEqual([]);
+    for (const text of [
+      'import type { X } from "../infrastructure/index";',
+      'export type { X } from "../infrastructure/index";',
+      'export * from "../infrastructure/index";',
+      'const load = import(`../infrastructure/index`);',
+      'const load = import("../infrastructure/index");'
+    ]) expect(analyzeRepositoryFiles(completeModule("runtime", [{ path, text: overview + text }])).violations).toEqual(expect.arrayContaining([expect.objectContaining({ ruleId: "ARCH-DOMAIN-DEPENDENCY", path })]));
+  });
+
   it("reports a missing module infrastructure directory", () => {
     const result = analyzeRepositoryFiles([
       { path: "src/modules/runtime/README.md", text: "runtime" },

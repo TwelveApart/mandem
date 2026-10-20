@@ -21,6 +21,21 @@ describe("check-documentation CLI", () => {
       await writeFile(join(root, "docs", "README.md"), "# now invalid\n");
       const script = join(process.cwd(), "scripts", "check-documentation.ts");
       expect(execFileSync("bun", [script, "--mode", "revision", "--revision", revision], { cwd: root, encoding: "utf8" })).toBe("");
+      git(root, "add", "docs/README.md");
+      await writeFile(join(root, "docs", "README.md"), "[guide](guide.md)\n");
+      expect(execFileSync("bun", [script, "--mode", "full"], { cwd: root, encoding: "utf8" })).toBe("");
+      expect(() => execFileSync("bun", [script, "--mode", "staged"], { cwd: root, encoding: "utf8" })).toThrow();
+      git(root, "commit", "-m", "Remove fixture navigation");
+      const head = git(root, "rev-parse", "HEAD");
+      try {
+        execFileSync("bun", [script, "--mode", "changed", "--base-ref", revision, "--head-ref", head], { cwd: root, encoding: "utf8" });
+        throw new Error("invalid committed navigation unexpectedly conformed");
+      } catch (error: unknown) {
+        const output = error as { status?: number; stdout?: string };
+        expect(output.status).toBe(1);
+        expect(output.stdout).toContain("DOC-LOCAL-INDEX docs/guide.md");
+      }
+      await writeFile(join(root, "docs", "README.md"), "# now invalid again\n");
       try {
         execFileSync("bun", [script, "--mode", "full"], { cwd: root, encoding: "utf8" });
         throw new Error("dirty checkout unexpectedly conformed");

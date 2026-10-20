@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { changedGitEntries, analyzeDocumentationRevision } from "@/modules/architecture-standard/api/composition";
-import { FileSystemSnapshot } from "../infrastructure/repositories/file-system-snapshot";
-import { GitRepositorySnapshot } from "../infrastructure/repositories/git-repository-snapshot";
+import { FileSystemSnapshot, GitRepositorySnapshot } from "@twelveapart/arch-check/node";
+import { snapshotOptions } from "../api/composition";
 import { analyzeDocumentation } from "../application/use-cases/analyze-documentation";
 import { documentationPolicyV1 } from "../domain/repository-policy";
 
@@ -21,7 +21,7 @@ describe("repository snapshot adapters", () => {
       await writeFile(join(root, "docs", "guide.yaml"), "name: guide\n");
       await writeFile(join(root, "source.ts"), "/** @fileoverview source. */\n");
       await writeFile(join(root, "node_modules", "ignored", "package.md"), "ignored\n");
-      const paths = (await new FileSystemSnapshot().readWorkingTree(root)).files.map(({ path }) => path);
+      const paths = (await new FileSystemSnapshot(snapshotOptions).readWorkingTree(root)).files.map(({ path }) => path);
       expect(paths).toEqual(expect.arrayContaining(["docs/guide.yaml", "source.ts"]));
       expect(paths).not.toContain("node_modules/ignored/package.md");
     } finally { await rm(root, { recursive: true, force: true }); }
@@ -41,7 +41,7 @@ describe("repository snapshot adapters", () => {
       await writeFile(join(root, "docs", "README.md"), "[guide](renamed.md)\n");
       command(root, "add", "."); command(root, "commit", "-m", "rename");
       const head = command(root, "rev-parse", "HEAD");
-      const snapshots = new GitRepositorySnapshot();
+      const snapshots = new GitRepositorySnapshot(snapshotOptions);
       expect((await snapshots.readRevision(root, base)).files.find(({ path }) => path === "docs/guide.md")?.text).toBe("# first\n");
       expect(await changedGitEntries(root, base, head)).toEqual(expect.arrayContaining([expect.objectContaining({ status: "R", oldPath: "docs/guide.md", path: "docs/renamed.md" })]));
       expect((await analyzeDocumentationRevision(root, head)).violations).toEqual([]);
@@ -78,7 +78,7 @@ describe("repository snapshot adapters", () => {
       command(root, "add", "."); command(root, "commit", "-m", "remove handbook link");
       const head = command(root, "rev-parse", "HEAD");
       const policy = { ...documentationPolicyV1, rootIndexEntries: ["handbook/INDEX.md"], specialIndexes: { handbook: ["INDEX.md"] } };
-      const result = await analyzeDocumentation(new GitRepositorySnapshot(), { root, mode: "revision", revision: head, changes: await changedGitEntries(root, base, head) }, policy);
+      const result = await analyzeDocumentation(new GitRepositorySnapshot(snapshotOptions), { root, mode: "revision", revision: head, changes: await changedGitEntries(root, base, head) }, policy);
       expect(result.violations).toEqual(expect.arrayContaining([expect.objectContaining({ ruleId: "DOC-LOCAL-INDEX", path: "handbook/guide.md" })]));
     } finally { await rm(root, { recursive: true, force: true }); }
   });
@@ -89,7 +89,7 @@ describe("repository snapshot adapters", () => {
     try {
       await writeFile(join(outside, "secret.md"), "secret\n");
       await symlink(outside, join(root, "escape"));
-      expect((await new FileSystemSnapshot().readWorkingTree(root)).files.map(({ path }) => path)).not.toContain("escape/secret.md");
+      expect((await new FileSystemSnapshot(snapshotOptions).readWorkingTree(root)).files.map(({ path }) => path)).not.toContain("escape/secret.md");
     } finally { await rm(root, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); }
   });
 });

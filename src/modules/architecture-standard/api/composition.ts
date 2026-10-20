@@ -1,12 +1,11 @@
 /** @fileoverview Temporary compile seam for architecture analysis composition. */
 import { evaluateArchitecture } from "../domain/rules";
-import { analyzeRepository } from "../application/use-cases/analyze-repository";
 import { analyzeAuthoredSources } from "../application/use-cases/analyze-authored-sources";
 import { analyzeDocumentation } from "../application/use-cases/analyze-documentation";
 import { checkAuthoredPath as checkPath } from "../application/use-cases/check-authored-path";
-import { FileSystemTree } from "../infrastructure/repositories/file-system-tree";
-import { FileSystemSnapshot } from "../infrastructure/repositories/file-system-snapshot";
-import { GitRepositorySnapshot } from "../infrastructure/repositories/git-repository-snapshot";
+import { FileSystemSnapshot, GitRepositorySnapshot } from "@twelveapart/arch-check/node";
+import { documentationPolicyV1 } from "../domain/repository-policy";
+
 import { BunCommandRunner } from "../infrastructure/services/bun-command-runner";
 import { parseClaudePostToolUse, type ProviderPathEvent } from "../infrastructure/provider-events/claude-post-tool-use";
 import { parseCodexPostToolUse } from "../infrastructure/provider-events/codex-post-tool-use";
@@ -17,24 +16,26 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { AnalysisResult, RepositoryFile } from "../domain/types";
 import type { GitChange } from "../application/repositories/repository-snapshot";
 
+export const snapshotOptions = { excludedSegments: documentationPolicyV1.excludedSegments, excludedPrefixes: documentationPolicyV1.excludedPrefixes, textExtensions: [".ts", ".tsx", ".md", ".yaml", ".yml"], gitMaxBufferBytes: 10 * 1024 * 1024 };
+
 export function analyzeRepositoryFiles(files: readonly RepositoryFile[]): AnalysisResult {
   return evaluateArchitecture(files);
 }
 
-export async function analyzeDirectory(root: string): Promise<AnalysisResult> { return analyzeRepository(new FileSystemTree(), root); }
+export async function analyzeDirectory(root: string): Promise<AnalysisResult> { return evaluateArchitecture((await new FileSystemSnapshot(snapshotOptions).readWorkingTree(root)).files); }
 /** Checks only local filesystem and native Git refs; it never contacts a provider. */
-export async function analyzeDocumentationDirectory(root: string): Promise<AnalysisResult> { return analyzeDocumentation(new FileSystemSnapshot(), { root, mode: "working" }); }
-export async function analyzeAuthoredSourceDirectory(root: string): Promise<AnalysisResult> { return analyzeAuthoredSources(new FileSystemSnapshot(), { root, mode: "working" }); }
+export async function analyzeDocumentationDirectory(root: string): Promise<AnalysisResult> { return analyzeDocumentation(new FileSystemSnapshot(snapshotOptions), { root, mode: "working" }); }
+export async function analyzeAuthoredSourceDirectory(root: string): Promise<AnalysisResult> { return analyzeAuthoredSources(new FileSystemSnapshot(snapshotOptions), { root, mode: "working" }); }
 export async function analyzeStagedRepository(root: string): Promise<{ documentation: AnalysisResult; authoredSources: AnalysisResult }> {
-  const snapshots = new GitRepositorySnapshot();
+  const snapshots = new GitRepositorySnapshot(snapshotOptions);
   return { documentation: await analyzeDocumentation(snapshots, { root, mode: "staged" }), authoredSources: await analyzeAuthoredSources(snapshots, { root, mode: "staged" }) };
 }
-export async function analyzeStagedDocumentation(root: string): Promise<AnalysisResult> { return analyzeDocumentation(new GitRepositorySnapshot(), { root, mode: "staged" }); }
-export async function analyzeStagedAuthoredSources(root: string): Promise<AnalysisResult> { return analyzeAuthoredSources(new GitRepositorySnapshot(), { root, mode: "staged" }); }
-export async function analyzeDocumentationRevision(root: string, revision: string, changes?: readonly GitChange[]): Promise<AnalysisResult> { return analyzeDocumentation(new GitRepositorySnapshot(), { root, mode: "revision", revision, changes }); }
-export async function analyzeAuthoredSourceRevision(root: string, revision: string, changes?: readonly GitChange[]): Promise<AnalysisResult> { return analyzeAuthoredSources(new GitRepositorySnapshot(), { root, mode: "revision", revision, changes }); }
-export async function changedGitEntries(root: string, base: string, head: string): Promise<readonly GitChange[]> { return new GitRepositorySnapshot().changedEntries(root, base, head); }
-export async function checkAuthoredPath(root: string, path: string) { return checkPath(root, path, new FileSystemSnapshot(), new BunCommandRunner()); }
+export async function analyzeStagedDocumentation(root: string): Promise<AnalysisResult> { return analyzeDocumentation(new GitRepositorySnapshot(snapshotOptions), { root, mode: "staged" }); }
+export async function analyzeStagedAuthoredSources(root: string): Promise<AnalysisResult> { return analyzeAuthoredSources(new GitRepositorySnapshot(snapshotOptions), { root, mode: "staged" }); }
+export async function analyzeDocumentationRevision(root: string, revision: string, changes?: readonly GitChange[]): Promise<AnalysisResult> { return analyzeDocumentation(new GitRepositorySnapshot(snapshotOptions), { root, mode: "revision", revision, changes }); }
+export async function analyzeAuthoredSourceRevision(root: string, revision: string, changes?: readonly GitChange[]): Promise<AnalysisResult> { return analyzeAuthoredSources(new GitRepositorySnapshot(snapshotOptions), { root, mode: "revision", revision, changes }); }
+export async function changedGitEntries(root: string, base: string, head: string): Promise<readonly GitChange[]> { return new GitRepositorySnapshot(snapshotOptions).changedEntries(root, base, head); }
+export async function checkAuthoredPath(root: string, path: string) { return checkPath(root, path, new FileSystemSnapshot(snapshotOptions), new BunCommandRunner()); }
 
 export interface ProviderPostWriteResult {
   readonly event: ProviderPathEvent;
@@ -90,7 +91,7 @@ export async function checkProviderPostWrite(provider: "claude" | "codex", input
   const normalizedEvents = await Promise.all(parsed.map(async (event) => ({ ...event, path: await repositoryPath(root, cwd, event.path) })));
   const events = [...new Map(normalizedEvents.map((event) => [`${event.operation}:${event.path}`, event] as const)).values()].sort((left, right) => left.path.localeCompare(right.path) || left.operation.localeCompare(right.operation));
   if (events.length === 0) throw new Error("event contains no valid paths");
-  const snapshots = new FileSystemSnapshot();
+  const snapshots = new FileSystemSnapshot(snapshotOptions);
   const runner = new BunCommandRunner();
   return Promise.all(events.map(async (event) => ({ event, result: await checkPath(root, event.path, snapshots, runner, event.operation) })));
 }

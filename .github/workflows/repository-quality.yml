@@ -26,6 +26,8 @@ jobs:
           (cd "$RUNNER_TEMP/git-native-issue" && ./install.sh "$HOME/.local")
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: bun install --frozen-lockfile
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.TWELVEAPART_PACKAGES_READ_TOKEN }}
       - run: bun run check
       - run: bun run build
       - run: git issue fsck
