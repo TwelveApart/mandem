@@ -25,7 +25,10 @@ jobs:
           git clone --branch v1.3.3 --depth 1 https://github.com/remenoscodes/git-native-issue.git "$RUNNER_TEMP/git-native-issue"
           (cd "$RUNNER_TEMP/git-native-issue" && ./install.sh "$HOME/.local")
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - run: bun install --frozen-lockfile
+      - name: Install exact dependencies
+        run: |
+          printf '%s\n' '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}' >> .npmrc
+          bun install --frozen-lockfile
         env:
           NODE_AUTH_TOKEN: ${{ secrets.TWELVEAPART_PACKAGES_READ_TOKEN }}
       - run: bun run check
