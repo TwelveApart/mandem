@@ -1,4 +1,5 @@
 /** @fileoverview The one rule that matches a registered session to a live Herdr agent in any workspace. */
+import { labelFor } from "./pane-labels";
 import type { LiveAgent } from "./streams";
 
 /** What Mandem reads from one Herdr server: live agents, and the panes it owns by label. */
@@ -7,10 +8,31 @@ export interface LiveServer {
   /** Panes labelled `mandem:LABEL`. More than one pane for a label means that label is shared. */
   readonly owned: Readonly<Record<string, readonly string[]>>;
   /**
+   * Agents in panes that another consumer's label owns. They are not this service's: a wake, a kill, a stall check
+   * and a name match skip them. Their names still count for one thing, because Herdr's names are unique on a server.
+   */
+  readonly foreign?: readonly ForeignAgent[];
+  /** Panes another consumer's label owns, with or without an agent. A launch never uses one. */
+  readonly foreignPanes?: readonly ForeignPane[];
+  /** The consumer this server was read for, so a message can name the label the service really uses. */
+  readonly consumer?: string;
+  /**
    * Records in the listing that could not be read and were skipped, one message each. Wakes ignore them. A launch or a
    * release must not, because a skipped record could be the agent that decides the answer. Absent means none.
    */
   readonly unreadable?: readonly string[];
+}
+
+export interface ForeignAgent {
+  readonly paneId: string;
+  readonly consumer?: string;
+  readonly name?: string;
+}
+
+export interface ForeignPane {
+  readonly paneId: string;
+  readonly label: string;
+  readonly consumer?: string;
 }
 
 export type AgentMatch =
@@ -20,8 +42,8 @@ export type AgentMatch =
 
 /**
  * A session registered with a pane matches the live agent in that pane. A session registered without one
- * matches the live agent with the same name. Herdr never reuses a closed pane ID, so a stale pane ID is
- * missing, not another agent. `nameMatches` is false when the agent has a name that differs from the
+ * matches the live agent with the same name. A stale pane ID is missing, not another agent, because Herdr was not seen to reuse a pane ID
+ * (observed, not promised: see the plan). `nameMatches` is false when the agent has a name that differs from the
  * session name: the stream monitor treats that as an identity mismatch, and a wake follows the pane the
  * session registered. A session without a registered pane is ambiguous when two owned panes share its
  * label, whatever else is named like it.
@@ -72,25 +94,28 @@ export function wakeRoute(input: LiveServer & {
   const ownedPanes = input.owned[session] ?? [];
   if (input.registered && input.paneId) {
     const agent = agents.find((candidate) => candidate.paneId === input.paneId);
-    return agent ? { kind: "wake", paneId: agent.paneId }
-      : { kind: "fail", reason: `Registered Herdr pane ${input.paneId} is not a live agent; register the session again with --pane` };
+    if (agent) return { kind: "wake", paneId: agent.paneId };
+    const foreign = input.foreignPanes?.find((pane) => pane.paneId === input.paneId);
+    return { kind: "fail", reason: foreign
+      ? `Registered Herdr pane ${input.paneId} is labelled ${foreign.label}, which another consumer owns; register the session again with its own pane`
+      : `Registered Herdr pane ${input.paneId} is not a live agent; register the session again with --pane` };
   }
   if (input.registered) {
     const match = matchLiveAgent(agents, { session }, input.owned);
     if (match.kind === "found") return { kind: "wake", paneId: match.agent.paneId };
-    if (match.kind === "ambiguous") return { kind: "fail", reason: match.duplicateLabel ? sharedLabel(match.duplicateLabel) : ambiguous(session) };
+    if (match.kind === "ambiguous") return { kind: "fail", reason: match.duplicateLabel ? sharedLabel(match.duplicateLabel, input.consumer) : ambiguous(session) };
     if (!input.urgent && ownedPanes.length === 0) return { kind: "none" };
     return { kind: "fail", reason: "No live Herdr agent has the name of this registered session; name the agent after the session or register --pane" };
   }
-  if (ownedPanes.length > 1) return { kind: "fail", reason: sharedLabel(session) };
+  if (ownedPanes.length > 1) return { kind: "fail", reason: sharedLabel(session, input.consumer) };
   const [pane] = ownedPanes;
   if (!pane) return { kind: "none" };
   const agent = agents.find((candidate) => candidate.paneId === pane);
   return agent ? { kind: "wake", paneId: agent.paneId } : { kind: "fail", reason: `The owned Herdr pane ${pane} has no live agent` };
 }
 
-function sharedLabel(label: string): string {
-  return `More than one owned Herdr pane is labelled mandem:${label}; close or relabel the extra panes so a wake reaches the right agent`;
+function sharedLabel(label: string, consumer?: string): string {
+  return `More than one owned Herdr pane is labelled ${labelFor(label, consumer)}; close or relabel the extra panes so a wake reaches the right agent`;
 }
 
 function ambiguous(session: string): string {

@@ -28,6 +28,8 @@ export interface FakeHerdr {
   readonly starts: { readonly name: string; readonly kind: string; readonly pane: string; readonly args: readonly string[]; readonly timeout: string | undefined }[];
   /** Panes at a shell prompt whose agent can be started, and what the next start does. */
   setStart(behavior: StartBehavior): void;
+  /** Breaks one thing while the rest answers, as a half-working Herdr does. */
+  setFault(fault: { incompatible?: boolean; listingFails?: boolean; promptTimesOut?: boolean }): void;
   /** While down, every command fails as real Herdr does with no server, and `status server` says not running. */
   setDown(down: boolean): void;
   /** Puts an agent into the fake, as a person opening one in a pane would. */
@@ -101,13 +103,17 @@ export function fakeHerdr(
   const workspaceFilter = (args: string[]): string | undefined => args[args.indexOf("--workspace") + 1];
 
   let down = false;
+  let fault: { incompatible?: boolean; listingFails?: boolean; promptTimesOut?: boolean } = {};
   const run = (args: string[]): unknown => {
     if (args[0] === "status") {
+      if (fault.incompatible && !down) return { status: "running", running: true, version: "0.1.0", compatible: false, endpoint_compatible: false, socket: "/fake/herdr.sock" };
       return down ? { status: "not_running", running: false, version: null, compatible: null, endpoint_compatible: null, socket: "/fake/herdr.sock" }
         : { status: "running", running: true, version: "0.9.0", compatible: true, endpoint_compatible: true, socket: "/fake/herdr.sock", restart_needed: false };
     }
     if (down) throw new HerdrUnavailable("server_not_running", "no herdr server is running at /fake/herdr.sock; run `herdr` to start or attach it");
     calls.push(args);
+    if (fault.listingFails && args[1] === "list") throw new HerdrUnavailable("timeout", "the herdr command herdr did not answer in time");
+    if (fault.promptTimesOut && args[0] === "agent" && args[1] === "prompt") { prompts.push({ target: args[2] ?? "", text: args[3] ?? "" }); throw new HerdrUnavailable("timeout", "the herdr command herdr did not answer in time"); }
     const [group, command, target, value] = args;
     if (group === "pane" && command === "list") {
       const only = args.includes("--workspace") ? workspaceFilter(args) : undefined;
@@ -171,7 +177,7 @@ export function fakeHerdr(
     if (group === "pane" && command === "run") return { id: "cli:pane:run", result: { type: "pane_run" } };
     throw new Error(`Unexpected Herdr command ${args.join(" ")}`);
   };
-  return { calls, prompts, closed, starts, setDown: (value) => { down = value; }, setStart: (behavior) => { startBehavior = behavior; },
+  return { calls, prompts, closed, starts, setDown: (value) => { down = value; }, setFault: (value) => { fault = value; }, setStart: (behavior) => { startBehavior = behavior; },
     addAgent: (agent) => { const index = plain.findIndex((candidate) => candidate.paneId === agent.paneId); if (index >= 0) plain.splice(index, 1); live.push(agent); },
     get agents() { return live; }, run, runAsync: async (args) => run(args) };
 }

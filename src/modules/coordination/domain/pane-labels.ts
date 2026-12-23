@@ -17,8 +17,21 @@ export function labelFor(session: string, consumer?: string): string {
   return `${labelPrefix(consumer)}${session}`;
 }
 
+/** What a Mandem label says: which consumer owns the pane (absent for the unnamed one) and which session it is for. */
+export interface ParsedLabel {
+  readonly consumer?: string;
+  readonly session: string;
+}
+
+/** Every Mandem label, whoever owns it. A label that no consumer writes, such as `mandem[Bad Name]:x`, is undefined. */
+export function parseLabel(label: string): ParsedLabel | undefined {
+  const named = /^mandem\[([a-z][a-z0-9-]{0,31})\]:(.*)$/su.exec(label);
+  if (named) return { consumer: named[1]!, session: named[2]! };
+  return label.startsWith("mandem:") ? { session: label.slice("mandem:".length) } : undefined;
+}
+
 /** The session a label names for this service, or undefined when the label is not this service's. */
 export function sessionOfLabel(label: string, consumer?: string): string | undefined {
-  const prefix = labelPrefix(consumer);
-  return label.startsWith(prefix) ? label.slice(prefix.length) : undefined;
+  const parsed = parseLabel(label);
+  return parsed !== undefined && parsed.consumer === consumer ? parsed.session : undefined;
 }

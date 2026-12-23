@@ -26,7 +26,9 @@ letter, then up to 31 lowercase letters, digits or hyphens). A named service has
 is `$XDG_STATE_HOME/mandem/consumers/NAME/coordination.sqlite` unless `--db` says otherwise, and its pane
 labels are `mandem[NAME]:SESSION`. A service without a name is the existing consumer's, unchanged: port
 8991 (or `COORD_SERVICE_PORT`), its own database and `mandem:SESSION` labels. At most one service on a
-Herdr server should be unnamed.
+Herdr server should be unnamed. Giving an unnamed service a name later starts it with an empty database and
+no longer owns its old `mandem:` panes: its sessions, messages and launches stay in the old database. Move them
+by starting the named service with `--db` set to the old database, and relabel the panes by hand.
 Stop with SIGINT/SIGTERM; restart with the same database path. Back up the SQLite
 database while stopped, including any remaining `-wal` file.
 
@@ -52,30 +54,44 @@ does not hold it, so a service names it by absolute path. The socket is `--herdr
 default. Run inside a pane, the pane's `HERDR_PANE_ID` is still the parent that the older pane launch splits.
 
 **Connection and health.** The service never exits for want of Herdr. It keeps a state, `connected` or
-`disconnected`, from `herdr status server --json` every 5 seconds and from every Herdr call, and picks Herdr up
-again when it returns, with no restart. `GET /health` reports `herdr` as `connected`, `disconnected` or
-`disabled` (`--no-herdr`), with `herdrSince`, `herdrReason` (no server running, command not found, timeout, not
-compatible), `pendingWakes` and `oldestPendingWake`. When Herdr is expected and disconnected, `ok` is `false` and
-the answer is HTTP 503, so `mandem health` exits non-zero. This changes the existing consumer too: a service
-started without `--no-herdr` now answers 503 when Herdr is missing, where it used to answer `ok: true`. A service
-that must run without Herdr says `--no-herdr`. A service with a launch configuration adds `launches`
+`disconnected`, and only a probe sets it: every 5 seconds the service runs `herdr status server --json` and then
+lists the agents, because a Herdr whose status answers while its listings hang cannot be used. A call that fails
+as unavailable (no server, command missing, timeout) asks for a probe at once but does not change the state, and
+a call that works changes nothing, so a slow Herdr cannot make the state flap. Each change and each new reason is
+written to the journal. A Herdr that returns is picked up with no restart. `GET /health` reports `herdr` as
+`connected`, `disconnected` or `disabled` (`--no-herdr`), with `herdrSince`, `herdrReason` (no server running,
+command not found, timeout, not compatible, listing failed), `pendingWakes` (sessions waiting),
+`oldestPendingWake` and `possiblyDeliveredWakes`. When Herdr is expected and disconnected, `ok` is `false` and
+the answer is HTTP 503, so `mandem health` exits non-zero, and it prints the answer's body, reason included. This
+changes the existing consumer too: a service started without `--no-herdr` now answers 503 when Herdr is missing,
+where it used to answer `ok: true`. A service that must run without Herdr says `--no-herdr`. For the same reason
+`isCoordServiceHealthy` is `false` while Herdr is away, although the service runs: a caller must not use it to decide
+whether to start another service. A service with a launch configuration adds `launches`
 (`starting`, `uncertain`, and `earliestRelease`, the first time an uncertain launch can be released); an
 uncertain launch needs a person but is not a fault, so it does not change `ok`. While Herdr is away, `launch
 recover` and `launch release` fail with HTTP 503 and say so: an unreachable Herdr is never read as an empty pane.
+Stream checks do not read an unreachable Herdr either: they report it in `diagnostics` and raise no stall and no
+missing-claim entry.
 
-**Wakes missed while Herdr is away are kept.** A wake that fails is stored in the database (`pending_wakes`)
-and shown in `/health`. Each time the connection becomes `connected`, and when the service starts, every
-pending wake is tried once, oldest first. A pending wake is dropped, without a prompt, when its message has been
-acknowledged or its session is no longer registered. One that fails again stays for the next reconnect, and
-nothing loops. A pending wake has no time limit and no timer: it waits until the next reconnect or restart,
-and a wake that failed while Herdr was connected (a stale pane, a missing agent) waits for the same. The message
-itself stays in the inbox either way.
+**Wakes missed while Herdr is away are kept, one row per session.** A wake that fails is stored in the database
+(`session_wakes`) and shown in `/health`. A prompt only says to read the inbox, so a session has one row however
+many messages wait, and the rows are as few as the sessions. When a probe finds Herdr `connected`, and when the
+service starts, each row is tried once, oldest first, with one prompt per session. The same rule decides who is
+woken as for a live message, so a session that was never registered but owns a pane is woken too. A row is
+dropped, without a prompt, when every message in it has been acknowledged, or when the rule says nobody is to be
+woken. One that fails again stays for the next reconnect, and nothing loops. A pending wake has no time limit and no
+timer: it waits until the next reconnect or restart, and a wake that failed while Herdr was connected (a stale
+pane, a missing agent) waits for the same. A prompt that **timed out may have arrived**, so it is never sent
+again by itself: it is written to the journal, counted in `possiblyDeliveredWakes` until the service restarts, and
+removed from the rows. The message itself stays in the inbox in every case. When the service stops, a retry ends
+between sessions, and a database write that fails while recording a wake is written to the journal and nothing more.
 
-**Labels.** One function maps a label to its owner, and reads, kills, launches, the duplicate check, the wake
-rule and the launch's label check all use it. A named service owns only `mandem[NAME]:SESSION` labels and the
-unnamed one only `mandem:SESSION`, so two services on one server never close each other's panes. Agent names
-are unique on a Herdr server: two consumers must not give two agents one session name, so a consumer prefixes
-its names. A launch already refuses a name that a live agent has.
+**Labels.** Every Mandem label has an owner: `mandem:SESSION` belongs to the unnamed consumer and
+`mandem[NAME]:SESSION` to the consumer NAME, and one function reads both. A pane owned by another consumer is
+foreign to a service. A launch refuses a foreign pane, and wakes, name matching, stall checks and kills skip the
+agents in foreign panes, so two services on one server never prompt, count or close each other's agents. Agent
+names are unique on a Herdr server: two consumers must not give two agents one session name, so a consumer
+prefixes its names, and a launch refuses a name that a live agent has, wherever that agent is.
 
 The adapter lists panes and agents on the whole Herdr server, so sessions in any workspace
 are found, observed and woken. It needs no workspace. Only launching a pane needs a parent
@@ -95,7 +111,7 @@ is trusted, so a different agent started in that pane is prompted too, and strea
 it as an identity mismatch. A session registered without a pane wakes the one live agent whose
 name equals the session ID. A session that is not registered wakes the agent in its owned
 `mandem:SESSION` pane. An unregistered name that only a live agent happens to carry wakes
-nobody. Herdr never reuses a closed pane ID, so a stale registration fails. Two matches
+nobody. A closed pane's ID was not seen to be reused (observed in Herdr 0.9.0, not promised, and a Herdr restart was not tested), so a stale registration normally fails; Mandem does not rely on it, because a wake trusts the registered pane. Two matches
 (including two owned panes with the session's label), or an owned pane whose agent exited,
 fail the wake. So does a `stream.need` for a registered session that finds nobody; for a name
 that is not registered and has no owned pane, nothing is woken and nothing is reported. A failed wake names the session in
@@ -201,7 +217,9 @@ Each step has one rule:
    `recover` on one whose pane is empty says so. A finished agent stays in its pane (as `done`), so the
    way out of every message is the same: end the agent in that pane (quit it or close the pane), then
    release the launch. Releasing clears the session's registered pane when that is the launch's pane, so a
-   pane that Herdr reuses never points the old session at another agent.
+   pane ID that Herdr might reuse never points the old session at another agent. A launch's open row on a
+   pane vouches only for an agent that has the launch's session name; any other agent there counts as live for
+   the stream of a registration that names that pane.
 
 ## Operation and verification
 

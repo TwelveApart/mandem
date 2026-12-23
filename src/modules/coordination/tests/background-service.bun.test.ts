@@ -91,6 +91,42 @@ test("a wake missed while Herdr is away is kept, shown in health, and delivered 
   expect(f.herdr.prompts).toHaveLength(1);
 });
 
+test("a Herdr whose status answers but whose listings fail is disconnected, and calls that work cannot make it connected", async () => {
+  const f = service({ agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }] });
+  expect(await f.health()).toMatchObject({ ok: true, herdr: "connected" });
+  f.herdr.setFault({ listingFails: true });
+  await f.until(async () => (await f.healthResponse()).status === 503);
+  expect(await f.health()).toMatchObject({ ok: false, herdr: "disconnected", herdrReason: expect.stringContaining("agent list failed") });
+  for (let round = 0; round < 5; round++) { await fetch(f.server.url + "/sessions"); await Bun.sleep(30); expect((await f.healthResponse()).status).toBe(503); }
+  f.herdr.setFault({});
+  await f.until(async () => (await f.healthResponse()).status === 200);
+  expect(await f.health()).toMatchObject({ ok: true, herdr: "connected" });
+});
+
+test("an incompatible Herdr stays disconnected however many calls work, until a probe says otherwise", async () => {
+  const f = service({ agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }] });
+  f.herdr.setFault({ incompatible: true });
+  await f.until(async () => (await f.healthResponse()).status === 503);
+  expect(await f.health()).toMatchObject({ ok: false, herdr: "disconnected", herdrReason: expect.stringContaining("not compatible") });
+  for (let round = 0; round < 5; round++) { await fetch(f.server.url + "/sessions"); await f.post("/panes/kill", { label: "none" }); await Bun.sleep(30); expect((await f.healthResponse()).status).toBe(503); }
+  f.herdr.setFault({});
+  await f.until(async () => (await f.healthResponse()).status === 200);
+  expect((await f.healthResponse()).status).toBe(200);
+});
+
+test("a prompt that times out is sent once, shown in health, and not repeated as the connection comes and goes", async () => {
+  const f = service({ agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }] });
+  f.herdr.setFault({ promptTimesOut: true });
+  await f.post("/sessions/register", { session: "eng", role: "engineer", data: { herdrPaneId: "w1:p1" } });
+  await f.post("/messages", { topic: "session:eng", type: "handoff", subject: "#64", sender: "orchestrator" });
+  await f.until(async () => (await f.health()).possiblyDeliveredWakes === 1);
+  expect(await f.health()).toMatchObject({ possiblyDeliveredWakes: 1, pendingWakes: 0 });
+  for (let round = 0; round < 4; round++) { f.herdr.setDown(true); await Bun.sleep(100); f.herdr.setDown(false); await Bun.sleep(100); }
+  expect(f.herdr.prompts).toHaveLength(1);
+  const inbox = (await (await fetch(f.server.url + "/messages?topic=session:eng")).json()) as unknown[];
+  expect(inbox).toHaveLength(1);
+});
+
 test("a pending wake is not delivered when its message was acknowledged meanwhile", async () => {
   const f = service({ agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }], down: true });
   await f.post("/sessions/register", { session: "eng", role: "engineer", data: { herdrPaneId: "w1:p1" } });
@@ -142,15 +178,43 @@ test("recover and release while Herdr is away fail and say so; they never read t
   expect((await f.post("/launches/release", { session: "builder-a", confirmNoAgent: true })).status).toBe(200);
 });
 
-test("a launch refuses a pane labelled for another session under the service's own label scheme only", async () => {
-  for (const [consumer, label, refused] of [[undefined, "mandem:other", true], [undefined, "mandem[alpha]:other", false], ["alpha", "mandem[alpha]:other", true], ["alpha", "mandem:other", false]] as const) {
+test("a launch refuses a pane labelled for another session, and a pane owned by another consumer, under every scheme", async () => {
+  for (const [consumer, label, text] of [
+    [undefined, "mandem:other", "labelled for the session other"],
+    [undefined, "mandem[alpha]:other", "owns, not this service"],
+    ["alpha", "mandem[alpha]:other", "labelled for the session other"],
+    ["alpha", "mandem:other", "owns, not this service"],
+    ["alpha", "mandem[beta]:builder-a", "owns, not this service"],
+  ] as const) {
     const f = service({ launching: true, consumer, label });
     const response = await f.post("/launches", f.body());
-    if (refused) {
-      expect(response.status).toBe(409);
-      expect(await response.text()).toContain("labelled for the session other");
-    } else expect(response.status).toBe(200);
+    expect(response.status, `${consumer ?? "unnamed"} on ${label}`).toBe(409);
+    expect(await response.text()).toContain(text);
+    expect(f.herdr.calls.some((call) => call[0] === "agent" && call[1] === "start")).toBe(false);
   }
+});
+
+test("a service never wakes or closes another consumer's agent, and an unnamed service does not count it as its own", async () => {
+  const f = service({ agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng", label: "mandem[alpha]:eng" }] });
+  await f.post("/sessions/register", { session: "eng", role: "engineer" });
+  await f.post("/messages", { topic: "session:eng", type: "handoff", subject: "#64", sender: "orchestrator" });
+  await Bun.sleep(150);
+  expect(f.herdr.prompts).toEqual([]);
+  await f.post("/panes/kill", { label: "eng" });
+  expect(f.herdr.calls.some((call) => call[0] === "pane" && call[1] === "close")).toBe(false);
+  // The same agent is that consumer's own for a service named alpha.
+  const alpha = service({ consumer: "alpha", agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng", label: "mandem[alpha]:eng" }] });
+  await alpha.post("/sessions/register", { session: "eng", role: "engineer" });
+  await alpha.post("/messages", { topic: "session:eng", type: "handoff", subject: "#64", sender: "orchestrator" });
+  await alpha.until(() => alpha.herdr.prompts.length === 1);
+  expect(alpha.herdr.prompts).toHaveLength(1);
+});
+
+test("a launch refuses a session name that an agent in another consumer's pane already has", async () => {
+  const f = service({ launching: true, agents: [{ paneId: "w2:p1", kind: "codex", status: "idle", name: "builder-a", label: "mandem[alpha]:builder-a" }] });
+  const response = await f.post("/launches", f.body());
+  expect(response.status).toBe(409);
+  expect(await response.text()).toContain("A live agent named builder-a already exists");
 });
 
 test("the service listens on 127.0.0.1 only", async () => {

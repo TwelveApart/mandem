@@ -2,12 +2,10 @@
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 
-export type UnavailableReason = "server_not_running" | "command_missing" | "timeout" | "incompatible" | "unreadable";
+import { HerdrUnavailable } from "../domain/herdr-unavailable";
 
-/** Herdr cannot be used right now. Unlike any other failure, this one says something about the connection. */
-export class HerdrUnavailable extends Error {
-  constructor(readonly reason: UnavailableReason, message: string) { super(message); }
-}
+export { HerdrUnavailable };
+export type { UnavailableReason } from "../domain/herdr-unavailable";
 
 export interface HerdrCommandOptions {
   /** The command to run: an absolute path in a service, whose `PATH` need not include `herdr`. */
@@ -71,13 +69,21 @@ export function createHerdrCommand(options: HerdrCommandOptions = {}) {
   };
 }
 
-/** The cheap question: is Herdr there, and can Mandem talk to it? `herdr status server --json` always exits 0. */
+/**
+ * Is Herdr there, can Mandem talk to it, and does it answer a listing? `herdr status server --json` always exits 0 and
+ * can answer while listings hang, so the probe also lists the agents, the call every read and wake depends on.
+ */
 export async function probeHerdr(runAsync: (args: string[], timeoutMs?: number) => Promise<unknown>): Promise<void> {
   const status = await runAsync(["status", "server", "--json"], 5_000);
   if (!record(status)) throw new HerdrUnavailable("unreadable", "Herdr's status answer cannot be read");
   if (status.running !== true) throw new HerdrUnavailable("server_not_running", `no herdr server is running${typeof status.socket === "string" ? ` at ${status.socket}` : ""}`);
   if (status.compatible === false || status.endpoint_compatible === false) {
     throw new HerdrUnavailable("incompatible", `The herdr server${typeof status.version === "string" ? ` ${status.version}` : ""} is not compatible with this command`);
+  }
+  try { await runAsync(["agent", "list"], 5_000); }
+  catch (error) {
+    if (error instanceof HerdrUnavailable && (error.reason === "server_not_running" || error.reason === "command_missing")) throw error;
+    throw new HerdrUnavailable("listing_failed", `herdr agent list failed: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -92,13 +98,16 @@ export interface HerdrConnectionOptions {
   probe(): Promise<void>;
   now(): Date;
   intervalMs?: number;
-  /** Called each time the state becomes `connected`, including the first time: a start of the service counts as a reconnect. */
+  /** Called each time a probe changes the state to `connected`, including the first time: a start of the service counts as a reconnect. */
   onConnected(): void;
+  /** Called with each change of state or of its reason, so the journal shows an outage. */
+  onChange?(state: HerdrConnectionState): void;
 }
 
 /**
- * Keeps `connected` or `disconnected`, with the time of the last change and the reason. A probe every few seconds and
- * every call that succeeds or fails as unavailable update it, so a Herdr that returns is seen without a restart.
+ * Keeps `connected` or `disconnected`, with the time of the last change and the reason. Only a probe sets it, every few
+ * seconds, so a call that times out cannot make the state flap and a Herdr that returns is seen without a restart.
+ * A call that fails as unavailable asks for a probe at once.
  */
 export function createHerdrConnection(options: HerdrConnectionOptions) {
   let state: HerdrConnectionState = { state: "disconnected", since: options.now().toISOString(), reason: "Herdr has not been probed yet" };
@@ -108,8 +117,10 @@ export function createHerdrConnection(options: HerdrConnectionOptions) {
   const settled = new Promise<void>((resolve) => { first = resolve; });
   function change(next: { state: "connected" | "disconnected"; reason?: string }): void {
     const changed = next.state !== state.state;
+    const reasonChanged = !changed && next.state === "disconnected" && next.reason !== undefined && next.reason !== state.reason;
     if (changed) state = { state: next.state, since: options.now().toISOString(), ...(next.reason ? { reason: next.reason } : {}) };
-    else if (next.state === "disconnected" && next.reason && next.reason !== state.reason) state = { ...state, reason: next.reason };
+    else if (reasonChanged) state = { ...state, reason: next.reason! };
+    if (changed || reasonChanged) { try { options.onChange?.(state); } catch { /* a failing listener must not break the state */ } }
     if (changed && next.state === "connected") { try { options.onConnected(); } catch { /* a failing listener must not break the state */ } }
   }
   function check(): Promise<void> {
@@ -125,10 +136,9 @@ export function createHerdrConnection(options: HerdrConnectionOptions) {
     /** Settles after the first probe, so a health answer at startup is not a guess. */
     settled,
     check,
-    /** What a call showed. No error: Herdr answered. An unavailable error: it did not. Any other error says nothing. */
+    /** What a call showed. A call never sets the state. One that fails as unavailable asks for a probe now; anything else asks for nothing. */
     note(error?: unknown): void {
-      if (error === undefined) change({ state: "connected" });
-      else if (error instanceof HerdrUnavailable) change({ state: "disconnected", reason: error.message });
+      if (error instanceof HerdrUnavailable) void check();
     },
     start(): void {
       if (timer) return;
