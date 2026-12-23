@@ -73,9 +73,9 @@ The epic ExecPlan provides shared direction. It is not an implementation prompt.
 receive the complete approved ExecPlan for its issue and keep that plan's living sections current
 throughout execution.
 
-Implementation requires a self-contained issue ExecPlan that has passed clean-room review, received
-exact operator approval, and has `execution_authorized: true`. Do not infer permission from a
-scaffold, epic summary, chat summary, issue, or partial plan.
+Implementation requires a self-contained issue ExecPlan that has passed clean-room review, has the
+operator's approval of its current text, and has `execution_authorized: true`. Do not infer
+permission from a scaffold, epic summary, chat summary, issue, or partial plan.
 
 A clean-room plan reviewer uses the complete current `PLANS.md` as the primary review contract, not
 a copied checklist or remembered convention. Before dispatch, commit a review manifest that binds
@@ -135,17 +135,50 @@ or design boundary and refresh all five pre-review proofs before dispatch. Recor
 failure count, permit count, allowed choices, and operator choice in the git-native issue. A stale
 manifest or unavailable reviewer does not count because no reviewer judged the plan.
 
-Operator consent comes from a standalone `APPROVED` or `DENIED` response in the active Mandem
-conversation. Before requesting it, state one consent-boundary action and its immutable target:
-`execute-plan` for a reviewed plan commit and digest, `apply-ruleset` for a plan digest, ruleset
-digest, and implementation commit, or `merge-pr` for a repository, pull-request number, and head
-commit. Record the exact response in the native issue using `Mandem-Approval: v1`, push that issue
-ref, and verify the remote ref before acting. A changed target needs a new response.
+The operator approves each plan. Approval in clear words, in the active Mandem conversation or on
+the issue, covers the plan commit and digest the operator was shown. A standalone `APPROVED` is not
+required. The agent records the approval in the native issue as `Mandem-Approval: v1` with action
+`execute-plan`, pushes that issue ref, and verifies the remote ref before implementation. A changed
+plan needs a new approval.
 
-Do not substitute a GitHub approval, infer approval from broader wording, or require another
-account. Issue-ref and branch publication, pull-request creation, comments, and read-only checks
-are ordinary workflow steps. Use `bun run repository-ruleset:apply` and
-`bun run pr:merge:approved` for the guarded write actions; do not bypass their approval checks.
+`apply-ruleset` still needs the operator's own standalone `APPROVED` or `DENIED` response in the
+active Mandem conversation. Before requesting it, state the action and its immutable target: the
+plan digest, ruleset digest, and implementation commit. Record the exact response in the native
+issue using `Mandem-Approval: v1`, push that issue ref, and verify the remote ref before acting. A
+changed target needs a new response. Do not substitute a GitHub approval, infer approval from
+broader wording, or require another account.
+
+Issue-ref and branch publication, pull-request creation, comments, and read-only checks are
+ordinary workflow steps. Use `bun run repository-ruleset:apply` for the guarded ruleset write; do
+not bypass its approval check.
+
+## Review and merge
+
+Agents review and merge the work. The operator does not approve individual merges.
+
+A pull request merges only after a fresh session reviews its exact head and finds nothing to fix.
+The reviewer did not write or revise the change and receives no conversation from its author. An
+author never reviews its own pull request.
+
+The orchestrating agent records each verdict in the native issue, one record per reviewed head:
+
+    git issue comment <issue-id> -m "$(bun run review:record -- --issue <uuid> \
+      --repository <owner/name> --pull-request <number> --head <full-sha> --verdict clean \
+      --author-session <name> --reviewer-session <name> --review-file <path>)"
+
+Then it pushes that issue ref. The record names every session that wrote the change, the reviewing
+session, and the digest of the review text. Use `--verdict changes-required` for a review that
+found something to fix. A later record for the same head replaces an earlier one.
+
+Merge through `bun run pr:merge:reviewed -- --issue <uuid> --repository <owner/name>
+--pull-request <number> --head <full-sha>`. The command refuses when the issue ref is not pushed,
+when no record shows a clean review of that exact head, when the newest record asks for changes,
+when the record lists the reviewer as an author, and when the pull request head has moved. GitHub
+also refuses the merge until `repository-quality` passes on that head. A new commit makes a new
+head, which needs a new review.
+
+The merge command trusts the session names in the record and cannot check who wrote the change.
+The orchestrating agent is responsible for naming every author session accurately.
 
 During implementation, keep `Progress`, `Surprises & Discoveries`, `Decision Log`, and
 `Outcomes & Retrospective` current. Continue through approved milestones without asking the
@@ -185,4 +218,5 @@ Write a behaviorally meaningful failing test before implementation. Make it pass
 appropriate change, then refactor only while tests remain green.
 
 Workers use isolated Git worktrees. They commit, push, and open a pull request, but never merge.
-The orchestrating agent may merge only through the exact approved merge command.
+The orchestrating agent may merge only through `bun run pr:merge:reviewed`, after a clean review of
+the exact head is recorded.

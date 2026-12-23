@@ -1,6 +1,7 @@
-/** @fileoverview Merges one pull request only at its conversation-approved exact head. */
-import { ApprovalContractError, type ApprovalRecord } from "../src/modules/architecture-standard/domain/approval-contract";
-import { ApprovalDeniedError, approvalRequest, assertApproval, type GitClient } from "./check-approval";
+/** @fileoverview Merges one pull request only at the exact head that an independent session reviewed clean. */
+import { ReviewEvidenceError } from "../src/modules/architecture-standard/domain/review-evidence";
+import type { GitClient } from "./check-approval";
+import { ReviewDeniedError, assertCleanReview, reviewRequest, type CleanReview, type ReviewRequest } from "./check-review";
 
 export interface PullRequestClient {
   run(arguments_: readonly string[]): Promise<{ readonly exitCode: number; readonly output: string }>;
@@ -8,14 +9,13 @@ export interface PullRequestClient {
 
 export class MergeTargetError extends Error {}
 
-export async function mergeApprovedPullRequest(
-  approval: ApprovalRecord,
+export async function mergeReviewedPullRequest(
+  request: ReviewRequest,
   gh: PullRequestClient,
-  authorize: () => Promise<void>,
+  requireReview: () => Promise<CleanReview>,
 ): Promise<void> {
-  await authorize();
-  if (approval.action !== "merge-pr" || !("repository" in approval.target) || !("pull_request" in approval.target) || !("head_sha" in approval.target)) throw new Error("merge approval target is invalid");
-  const target = approval.target;
+  await requireReview();
+  const target = request.target;
   const current = await gh.run([
     "pr",
     "view",
@@ -28,7 +28,7 @@ export async function mergeApprovedPullRequest(
     ".headRefOid",
   ]);
   if (current.exitCode !== 0) throw new Error(`pull-request read failed: ${current.output.trim()}`);
-  if (current.output.trim() !== target.head_sha) throw new MergeTargetError("pull-request head changed after approval");
+  if (current.output.trim() !== target.head_sha) throw new MergeTargetError("pull-request head changed after review");
   const merged = await gh.run([
     "pr",
     "merge",
@@ -69,22 +69,16 @@ if (import.meta.main) {
     if (arguments_.length !== 8 || new Set(flags).size !== 4 || flags.some((flag) => !expected.includes(flag))) {
       throw new MergeTargetError("merge command has missing, duplicate, or unknown flags");
     }
-    const issueId = argument("--issue");
-    const repository = argument("--repository") as "BrandonJF/mandem";
-    const pullRequest = Number(argument("--pull-request"));
-    const headSha = argument("--head");
-    const request = approvalRequest(issueId, "merge-pr", {
-      repository,
-      pull_request: pullRequest,
-      head_sha: headSha,
+    const request = reviewRequest(argument("--issue"), {
+      repository: argument("--repository"),
+      pull_request: Number(argument("--pull-request")),
+      head_sha: argument("--head"),
     });
     const git = commandClient("git");
-    await mergeApprovedPullRequest(request, commandClient("gh"), async () => {
-      await assertApproval(request, git);
-    });
-    console.log(`Pull request ${pullRequest} merged at ${headSha}.`);
+    await mergeReviewedPullRequest(request, commandClient("gh"), () => assertCleanReview(request, git));
+    console.log(`Pull request ${request.target.pull_request} merged at ${request.target.head_sha}.`);
   } catch (error: unknown) {
-    console.error(`approved merge failed: ${error instanceof Error ? error.message : "unexpected error"}`);
-    process.exitCode = error instanceof ApprovalDeniedError || error instanceof ApprovalContractError || error instanceof MergeTargetError ? 1 : 2;
+    console.error(`reviewed merge failed: ${error instanceof Error ? error.message : "unexpected error"}`);
+    process.exitCode = error instanceof ReviewDeniedError || error instanceof ReviewEvidenceError || error instanceof MergeTargetError ? 1 : 2;
   }
 }

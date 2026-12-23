@@ -160,14 +160,6 @@ export async function requestFromArguments(arguments_: readonly string[], git: G
       implementation_sha: head,
     });
   }
-  if (action === "merge-pr") {
-    assertExactFlags(arguments_, ["--issue", "--action", "--repository", "--pull-request", "--head"]);
-    return approvalRequest(issueId, action, {
-      repository: valueAfter(arguments_, "--repository") as "BrandonJF/mandem",
-      pull_request: Number(valueAfter(arguments_, "--pull-request")),
-      head_sha: valueAfter(arguments_, "--head"),
-    });
-  }
   if (action === "set-issue-graph") {
     assertExactFlags(arguments_, ["--issue", "--action", "--repository", "--graph-sha", "--issue-refs", "--issue-refs-sha", "--implementation-sha"]);
     let issueRefs: unknown;
