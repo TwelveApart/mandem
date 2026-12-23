@@ -78,7 +78,8 @@ export function parseActivityState(value: unknown): ActivityState {
 }
 export function parseLiveAgent(value: unknown): LiveAgent {
   const input = record(value);
-  return { paneId: line(input.paneId, "paneId"), state: parseActivityState(input.state), ...(input.name === undefined ? {} : { name: line(input.name, "agent name") }) };
+  return { paneId: line(input.paneId, "paneId"), state: parseActivityState(input.state), ...(input.name === undefined ? {} : { name: line(input.name, "agent name") }),
+    ...(input.kind === undefined ? {} : { kind: line(input.kind, "agent kind") }) };
 }
 export function parseObservation(value: unknown): StreamObservation {
   const input = record(value);

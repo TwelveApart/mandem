@@ -16,13 +16,13 @@ function service(withConfig = true) {
   const briefFile = join(worktree, "brief.md");
   writeFileSync(briefFile, "Do the work.\n");
   const config = join(dir, "launch.json");
-  writeFileSync(config, JSON.stringify({ version: 1, kind: "codex", args: ["-c", "model_instructions_file={briefFile}"] }));
-  const herdr = fakeHerdr([], [{ paneId: "w4:p1" }, { paneId: "w5:p1" }]);
+  writeFileSync(config, JSON.stringify({ version: 1, profiles: { builder: { kind: "codex", args: ["-c", "model_instructions_file={briefFile}"], timeoutMs: 1000, startMarginMs: 0 } } }));
+  const herdr = fakeHerdr([], [{ paneId: "w4:p1", cwd: worktree }, { paneId: "w5:p1", cwd: worktree }]);
   const server = startCoordinationServer({ databasePath: join(dir, "coord.sqlite"), port: 0, herdr: { run: herdr.run, runAsync: herdr.runAsync },
     ...(withConfig ? { launchConfigPath: config } : {}) });
   cleanup.push(async () => { await server.stop(); rmSync(dir, { recursive: true, force: true }); });
   const post = (path: string, body: unknown) => fetch(server.url + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  const body = (pane = "w4:p1", session = "builder-a") => ({ session, pane, worktree, briefFile, role: "engineer" });
+  const body = (pane = "w4:p1", session = "builder-a") => ({ session, task: "issue:1", profile: "builder", pane, worktree, briefFile, role: "engineer" });
   const sessions = async () => ((await (await fetch(server.url + "/sessions")).json()) as { sessions: { session: string; data?: Record<string, unknown> }[] }).sessions;
   const cli = async (...args: string[]): Promise<{ code: number; out: string; err: string }> => {
     const child = Bun.spawn(["bun", "src/cli/main.ts", ...args], { env: { ...process.env, MANDEM_COORD_URL: server.url }, stdout: "pipe", stderr: "pipe" });
@@ -63,7 +63,7 @@ test("a timeout after the agent started answers 409 with the row, then recover a
 test("the CLI launches, recovers and releases", async () => {
   const f = service();
   f.herdr.setStart("fails");
-  const launched = await f.cli("launch", "--session", "builder-a", "--pane", "w4:p1", "--worktree", f.worktree, "--brief-file", f.briefFile, "--role", "engineer");
+  const launched = await f.cli("launch", "--session", "builder-a", "--task", "issue:1", "--profile", "builder", "--pane", "w4:p1", "--worktree", f.worktree, "--brief-file", f.briefFile, "--role", "engineer");
   expect(launched.code).not.toBe(0);
   expect(launched.err).toContain("uncertain");
   const waiting = await f.cli("launch", "recover", "--session", "builder-a");
@@ -72,6 +72,10 @@ test("the CLI launches, recovers and releases", async () => {
   const refused = await f.cli("launch", "release", "--session", "builder-a");
   expect(refused.code).not.toBe(0);
   expect(refused.err).toContain("--confirm-no-agent");
+  const early = await f.cli("launch", "release", "--session", "builder-a", "--confirm-no-agent", "yes");
+  expect(early.code).not.toBe(0);
+  expect(early.err).toContain("before");
+  await Bun.sleep(1100); // the start's one-second timeout, and no margin
   const released = await f.cli("launch", "release", "--session", "builder-a", "--confirm-no-agent", "yes");
   expect(JSON.parse(released.out)).toMatchObject({ state: "released" });
   expect(JSON.parse((await f.cli("launches")).out)).toMatchObject([{ state: "released" }]);
@@ -81,7 +85,7 @@ test("a refused request is a 400, a missing field is named, and a service with n
   const f = service();
   const missing = await f.post("/launches", { session: "x" });
   expect(missing.status).toBe(400);
-  expect(await missing.text()).toContain("pane");
+  expect(await missing.text()).toContain("task");
   const none = service(false);
   const response = await none.post("/launches", none.body());
   expect(response.status).toBe(503);

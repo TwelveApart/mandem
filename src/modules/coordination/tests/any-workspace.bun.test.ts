@@ -10,9 +10,9 @@ import { fakeHerdr, type FakeAgent } from "./fakes/herdr";
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0)) await close(); });
 
-function service(agents: readonly FakeAgent[], plain: readonly { paneId: string; label?: string }[] = []) {
+function service(agents: readonly FakeAgent[], plain: readonly { paneId: string; label?: string }[] = [], malformed: { agents?: readonly unknown[] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "mandem-any-workspace-"));
-  const herdr = fakeHerdr(agents, plain);
+  const herdr = fakeHerdr(agents, plain, malformed);
   const server = startCoordinationServer({ databasePath: join(dir, "coord.sqlite"), port: 0, herdr: { run: herdr.run, runAsync: herdr.runAsync } });
   cleanup.push(async () => { await server.stop(); rmSync(dir, { recursive: true, force: true }); });
   const post = (path: string, body: unknown) => fetch(server.url + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -167,4 +167,20 @@ test("failed wakes are never silent: an ambiguous name, and an owned pane whose 
   expect((await f.health()).wakeFailures).toBe(2);
   expect(String((await f.health()).lastWakeError)).toContain("has no live agent");
   expect(f.herdr.prompts).toEqual([]);
+});
+
+test("problems are logged when they appear, again when one clears and returns, and not on every mixed listing of panes and agents", async () => {
+  const f = service([builder("w1:p1", "eng", "claude"), { ...builder("w5:p1", "a", "claude"), label: "mandem: " }], [], { agents: [{ pane_id: "w6:p1" }] });
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+  try {
+    // The sessions listing reads panes only. A stall check reads panes and agents. Both see the same bad pane.
+    for (let round = 0; round < 5; round++) {
+      await fetch(f.server.url + "/sessions");
+      await stalls(f);
+    }
+  } finally { console.error = original; }
+  expect(lines.filter((line) => line.includes("blank"))).toHaveLength(1);
+  expect(lines.filter((line) => line.includes("agent record"))).toHaveLength(1);
 });

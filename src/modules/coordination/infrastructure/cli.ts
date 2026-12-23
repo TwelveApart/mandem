@@ -18,7 +18,7 @@ mandem stream claim --stream STREAM --session SESSION
 mandem stream release --stream STREAM
 mandem repair check
 mandem repairs
-mandem launch --session SESSION --pane HERDR_PANE_ID --worktree PATH --brief-file PATH --role ROLE [--data JSON]
+mandem launch --session SESSION --task TASK --profile NAME --pane HERDR_PANE_ID --worktree PATH --brief-file PATH --role ROLE [--data JSON]
 mandem launch recover --session SESSION
 mandem launch release --session SESSION --confirm-no-agent yes
 mandem launches
@@ -62,8 +62,8 @@ export async function runCoordinationCommand(args: string[]): Promise<unknown> {
     return releaseLaunch(required(flags, "session"));
   }
   if (group === "launch") {
-    const flags = parseFlags(args.slice(1), ["session", "pane", "worktree", "brief-file", "role", "data"]);
-    return launchAgent({ session: required(flags, "session"), pane: required(flags, "pane"), worktree: required(flags, "worktree"),
+    const flags = parseFlags(args.slice(1), ["session", "task", "profile", "pane", "worktree", "brief-file", "role", "data"]);
+    return launchAgent({ session: required(flags, "session"), task: required(flags, "task"), profile: required(flags, "profile"), pane: required(flags, "pane"), worktree: required(flags, "worktree"),
       briefFile: required(flags, "brief-file"), role: required(flags, "role"), ...(flags.data !== undefined ? { data: data(flags) } : {}) });
   }
   if (group === "review" && action === "event") {

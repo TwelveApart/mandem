@@ -22,6 +22,8 @@ import { createStreamMonitor } from "../application/stream-monitor";
 import { createHerdrPaneIo } from "../infrastructure/herdr-pane";
 import { wakeRoute } from "../domain/live-agents";
 import { createLauncher } from "../application/launcher";
+import { claimDatabase } from "../infrastructure/database-owner";
+import { createProblemLog } from "../infrastructure/problem-log";
 import type { LaunchPolicy } from "../application/ports/launch-effects";
 import { loadLaunchPolicy } from "../infrastructure/launch-config";
 import { prepareRegistration } from "../infrastructure/session-routes";
@@ -48,7 +50,23 @@ export interface CoordinationServerOptions {
   herdr?: false | { parentPaneId?: string; run?: (args: string[]) => unknown; runAsync?: (args: string[], timeoutMs?: number) => Promise<unknown> };
 }
 
+/**
+ * Starts the service. A service that launches agents first claims its database: only the process that owns the database
+ * settles or changes launches, and a second one on the same database exits before it changes anything.
+ */
 export function startCoordinationServer(options: CoordinationServerOptions = {}) {
+  const databasePath = options.databasePath ?? defaultDatabasePath();
+  const launching = Boolean(options.launchConfigPath || options.launchPolicy);
+  if (launching && (options.herdr === false || (options.herdr === undefined && process.env.HERDR_ENV !== "1"))) throw new Error("Launching needs Herdr; start the service with Herdr enabled");
+  mkdirSync(dirname(databasePath), { recursive: true, mode: 0o700 });
+  const claim = launching ? claimDatabase(databasePath) : undefined;
+  try {
+    const service = startOwned(options, databasePath);
+    return { ...service, async stop() { try { await service.stop(); } finally { claim?.release(); } } };
+  } catch (error) { claim?.release(); throw error; }
+}
+
+function startOwned(options: CoordinationServerOptions, databasePath: string) {
   if (options.reviewConfigPath && options.reviews) throw new Error("Choose a review config file or injected review adapters");
   if (options.slotConfigPath && options.slots) throw new Error("Choose a slot config file or injected slot consumer");
   if (options.launchConfigPath && options.launchPolicy) throw new Error("Choose a launch config file or an injected launch policy");
@@ -56,7 +74,6 @@ export function startCoordinationServer(options: CoordinationServerOptions = {})
   const repairOptions = options.repairConfigPath ? loadRepairConfiguration(options.repairConfigPath) : options.repairs;
   const slotOptions = options.slotConfigPath ? loadSlotConfiguration(options.slotConfigPath) : options.slots;
   const reviewOptions = options.reviewConfigPath ? loadReviewConfiguration(options.reviewConfigPath) : options.reviews;
-  const databasePath = options.databasePath ?? defaultDatabasePath();
   const port = options.port ?? Number(process.env.COORD_SERVICE_PORT ?? 8991);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Port must be an integer between 0 and 65535");
   mkdirSync(dirname(databasePath), { recursive: true, mode: 0o700 });
@@ -66,22 +83,28 @@ export function startCoordinationServer(options: CoordinationServerOptions = {})
   const herdrOptions = options.herdr === false ? undefined : options.herdr ?? (
     process.env.HERDR_ENV === "1" ? { ...(process.env.HERDR_PANE_ID ? { parentPaneId: process.env.HERDR_PANE_ID } : {}) } : undefined);
   let lastHerdrProblem: { message: string; at: string } | undefined;
-  let lastProblemSet = "";
-  const paneIo = herdrOptions ? createHerdrPaneIo({ ...herdrOptions, onProblems: messages => {
-    // Every listing repeats the same problems, so log only when the set of problems changes. The time is when they were last seen.
-    const key = JSON.stringify([...messages].sort());
-    if (key !== lastProblemSet) for (const message of messages) console.error(`mandem: ${message}`);
-    lastProblemSet = key;
-    lastHerdrProblem = { message: messages.join("; "), at: (options.now?.() ?? new Date()).toISOString() };
+  // Every listing repeats the same problems, so each is logged when it appears or returns, not on every listing.
+  const problemLog = createProblemLog(line => console.error(`mandem: ${line}`));
+  const paneIo = herdrOptions ? createHerdrPaneIo({ ...herdrOptions, onProblems: report => {
+    problemLog.report(report);
+    const current = [...report.panes, ...(report.agents ?? [])];
+    if (current.length > 0) lastHerdrProblem = { message: current.join("; "), at: (options.now?.() ?? new Date()).toISOString() };
   } }) : undefined;
   const paneQueue = paneIo ? createPaneQueue(paneIo) : undefined;
   const launchPolicy = options.launchConfigPath ? loadLaunchPolicy(options.launchConfigPath) : options.launchPolicy;
   if (launchPolicy && !paneIo) throw new Error("Launching needs Herdr; start the service with Herdr enabled");
   const launcher = launchPolicy && paneIo ? createLauncher({
     store: stores.launchStore, herdr: paneIo, policy: launchPolicy, now: options.now,
-    registry: { async register({ session, role, pane, data }) {
-      await stores.sessionStore.register({ session, role, data: prepareRegistration(session, role, { ...data, herdrPaneId: pane }) });
-    } },
+    registry: {
+      validate(session, role, data) { prepareRegistration(session, role, data); },
+      async registeredPane(session) {
+        const pane = (await stores.sessionStore.get(session))?.data?.herdrPaneId;
+        return typeof pane === "string" ? pane : undefined;
+      },
+      async register({ session, role, pane, data }) {
+        await stores.sessionStore.register({ session, role, data: prepareRegistration(session, role, { ...data, herdrPaneId: pane }) });
+      },
+    },
   }) : undefined;
   // A launch that was reserved or starting when the last process stopped cannot be trusted. This runs before any request.
   void launcher?.settleAfterRestart();

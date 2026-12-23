@@ -73,44 +73,77 @@ SSE. No pane is required for durable delivery. The adapter runs the supplied she
 
 ## Launching agents
 
-`mandem launch` starts one agent in an existing Herdr pane and never starts it twice. The
-consumer supplies the rules in a configuration file, `mandem serve --launch-config PATH`.
-Mandem has no defaults for them, and without the file `POST /launches` answers 503.
+`mandem launch` starts one agent in an existing Herdr pane and never starts it twice. The consumer
+supplies the rules in a configuration file, `mandem serve --launch-config PATH`. Mandem has no
+defaults for them, and without the file `POST /launches` answers 503. A service with a launch
+configuration owns its database: it takes an exclusive lock on `DATABASE.owner` before it opens the
+database, settles anything or binds a port, so a second launching service on the same database, on any
+port, exits before it changes anything. The operating system frees the lock if the process dies.
 
-    {"version": 1, "kind": "codex", "args": ["-c", "model_instructions_file={briefFile}", "--cd", "{worktree}"],
-     "trustCheck": ["/path/to/check-trust", "{worktree}"], "timeoutMs": 60000}
+The file holds named profiles. A request picks one by name and never carries a command, so one
+service can start Claude and Codex builders and keeps one set of reservations.
 
-`kind` is a Herdr agent kind such as `codex` or `claude`. `args` follow `--` in `herdr agent start`,
-and may use `{session}`, `{pane}`, `{worktree}` and `{briefFile}`. The brief is passed by file, never
-as positional prompt text. `trustCheck` is an optional program that runs in the worktree and must
-exit 0; its standard error is the reason a launch is refused. `timeoutMs` (1000 to 300000) is how
-long Herdr waits for the agent to be ready. The worktree and the brief file must be absolute, the
-worktree a directory and the brief a non-empty file.
+    {"version": 1, "profiles": {
+      "codex-builder": {"kind": "codex", "args": ["-c", "model_instructions_file={briefFile}", "--cd", "{worktree}"],
+                        "trustCheck": ["/abs/path/to/check-trust", "{worktree}"], "timeoutMs": 60000, "startMarginMs": 30000},
+      "claude-builder": {"kind": "claude", "args": ["--model", "MODEL"]}}}
 
-    mandem launch --session builder-a --pane w4:p1 --worktree /abs/work --brief-file /abs/work/brief.md --role engineer [--data JSON]
+`kind` is a Herdr agent kind such as `codex` or `claude`. `args` follow `--` in `herdr agent start`.
+Only `{session}`, `{pane}`, `{worktree}` and `{briefFile}` are replaced; any other brace is literal, so
+inline JSON settings work. The brief is passed by file, never as positional prompt text. `trustCheck`
+is an optional program with an absolute path. It runs in the worktree and must exit 0; its standard
+error is the reason a launch is refused. It is killed with SIGKILL after `trustTimeoutMs` (30 seconds
+unless set), and a timeout is a refusal. `timeoutMs` (1000 to 300000) is how long Herdr waits for the
+agent to be ready, and `startMarginMs` is extra time after it during which a start may still produce an
+agent. The worktree and the brief file must be absolute, the worktree a directory and the brief a
+non-empty file.
+
+    mandem launch --session builder-a --task issue:64 --profile codex-builder --pane w4:p1 \
+      --worktree /abs/work --brief-file /abs/work/brief.md --role engineer [--data JSON]
     mandem launch recover --session builder-a
     mandem launch release --session builder-a --confirm-no-agent yes
     mandem launches
 
-A launch is one SQLite row in one of five states, and each step has one rule:
+**What the consumer does.** The consumer creates the workspace, the pane and the worktree before it
+launches, and opens the pane in the worktree: Mandem refuses a pane whose folder is not the worktree
+the request names. Mandem creates and removes none of them. After a refusal nothing changed in Mandem,
+so the consumer can fix the cause and ask again, or remove what it made. While a launch is
+`uncertain` it must not remove them. Mandem sends no brief and no first prompt. A Codex agent given
+only an instructions file will wait for input, so the consumer puts the first prompt in the profile's
+`args` or sends it with `herdr agent prompt` once the launch is `confirmed`.
 
-1. **Reserve.** The consumer's rules run first. A failed rule leaves no row and registers nothing.
-   Then the row is written as `reserved`. The write fails if another launch that is not released
-   holds the session name or the pane, or if a live agent already has the name or sits in the pane.
-2. **Start.** The row becomes `starting` and `herdr agent start` runs once.
-3. **Confirm.** When Herdr reports success and the agent is in the pane, Mandem names it,
+A launch is one SQLite row in one of five states. A launch belongs to a task: the request names the
+task (for a consumer that works in streams, the stream), and the database allows one open launch per
+task, per session and per pane. Each step has one rule:
+
+1. **Refuse first.** Everything that can refuse runs before any row exists, and a refusal leaves no
+   row and no registration: the session name (a Herdr agent name: a lowercase letter, then up to 31
+   lowercase letters, digits, `_` or `-`), the registration data (the same check as `session
+   register`), the profile, the worktree and brief, the trust check, the pane's folder, a pane label
+   of another session (`mandem:other` would give its agent that name), an open launch that holds the
+   task, session or pane, a live agent that has the name or sits in the pane, and a session already
+   registered to a pane that has a live agent, whatever name Herdr gave that agent.
+2. **Reserve, start.** The row is written as `reserved` with a deadline: now, plus the profile's
+   timeout, plus the margin. Then it becomes `starting` and `herdr agent start` runs once.
+3. **Confirm.** Only when Herdr reports success and the agent in the pane is the one that was started:
+   of the recorded kind, named like the session or unnamed, and not blocked. Mandem then names it,
    registers the session with `herdrPaneId` and the `--data` you gave (a stream starts a new
    assignment), and marks the row `confirmed`. Registration happens only here.
-4. **Uncertain.** A timeout, an error, an unreadable answer, a registration failure or a restart
-   in the middle moves the row to `uncertain` (HTTP 409 with the row). Nothing retries it. Every
-   later launch for that session or pane is refused with the row's state, so a blind retry cannot
-   start a second agent.
-5. **Recover or release.** `recover` reads the pane, not the name, because a timed-out start can
-   lose the name. An agent in the pane with no name, or the session's name, is adopted: it is named,
-   registered and confirmed, and nothing is started. A different name, or an empty pane, leaves the
-   row `uncertain` and says why. `release` frees the session and pane after you have checked that
-   no agent runs there; it refuses while one does, and it needs `--confirm-no-agent yes`. A confirmed
-   launch can be released the same way once its agent is gone.
+4. **Uncertain.** A timeout, an error, an unreadable answer, a registration failure, a blocked or
+   different agent, or a restart in the middle moves the row to `uncertain` (HTTP 409 with the row).
+   Nothing retries it. Every later launch for that session, task or pane is refused with the row's
+   state, so a blind retry cannot start a second agent.
+5. **Recover or release.** `recover` reads the pane, not the name, because a timed-out start can lose
+   the name. An agent in the pane with no name or the session's name, of the recorded kind and ready,
+   is adopted: it is named, registered and confirmed, and nothing is started. A blocked agent is
+   waiting at a question that a person must answer in its pane; Mandem never answers it. A different
+   kind or name, or an empty pane, leaves the row `uncertain` and says why. An empty pane proves
+   nothing before the row's deadline, because the `herdr` command can outlive the service: until it
+   passes, `release` is refused and `recover` says when it can be released. `release` then frees the
+   session, task and pane after you have checked that no agent runs there. It refuses while an agent
+   runs in the pane or a live agent has the session's name in any pane, and it needs
+   `--confirm-no-agent yes`. A confirmed launch can be released the same way once its agent is gone;
+   `recover` on one whose pane is empty says so.
 
 ## Operation and verification
 

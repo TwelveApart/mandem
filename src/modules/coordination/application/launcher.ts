@@ -1,5 +1,8 @@
-/** @fileoverview Safe launch: reserve a row, start once, confirm, and treat every doubt as uncertain until someone looks. */
-import { blockedBy, LaunchRefused, LaunchUncertain, liveConflict, recoveryFor, type LaunchRequest, type LaunchRow } from "../domain/launches";
+/** @fileoverview Safe launch: refuse before reserving, start once, confirm the agent that was started, and treat every doubt as uncertain. */
+import {
+  blockedBy, LaunchRefused, LaunchUncertain, recoveryFor, refusalBeforeReserve, releaseProblem, sessionNameProblem,
+  type LaunchRequest, type LaunchRow,
+} from "../domain/launches";
 import type { LaunchHerdr, LaunchPolicy, LaunchRegistry } from "./ports/launch-effects";
 import type { LaunchStore } from "./ports/launch-store";
 
@@ -14,10 +17,10 @@ export interface Launcher {
   launch(request: LaunchRequest): Promise<LaunchRow>;
   /** Looks at the reserved pane and acts on what is there. It never starts an agent. */
   recover(session: string): Promise<RecoveryResult>;
-  /** Frees the session and pane after a person has confirmed that no agent runs in the pane. */
+  /** Frees the session, task and pane after a person has confirmed that no agent runs, and the start's deadline has passed. */
   release(session: string, input: { readonly confirmNoAgent: boolean }): Promise<LaunchRow>;
   list(): Promise<LaunchRow[]>;
-  /** Call once at startup: a launch that was reserved or starting when the process stopped is uncertain. */
+  /** Call once at startup, and only in the process that owns the database. A launch that was reserved or starting is uncertain. */
   settleAfterRestart(): Promise<number>;
 }
 
@@ -36,32 +39,42 @@ export function createLauncher(options: { store: LaunchStore; herdr: LaunchHerdr
     return run.finally(() => { if (busy.get(session) === run) busy.delete(session); });
   }
   async function uncertain(row: LaunchRow, reason: string): Promise<LaunchUncertain> {
-    const moved = await store.move(row.session, ["reserved", "starting"], "uncertain", reason);
+    const moved = await store.move(row.id, ["reserved", "starting"], "uncertain", reason);
     return new LaunchUncertain(`The launch for ${row.session} is uncertain: ${reason}. Nothing will retry it; recover it or release it`, moved ?? row);
   }
+  /** Confirms only the agent this launch started: the pane's agent, of the recorded kind, ready. */
   async function confirm(row: LaunchRow, from: readonly LaunchRow["state"][]): Promise<LaunchRow> {
     const server = await herdr.readServer();
     const recovery = recoveryFor(row, server);
     if (recovery.kind === "wait") throw new Error(recovery.reason);
     if (recovery.rename) await herdr.renameAgent(recovery.paneId, row.session);
     await registry.register({ session: row.session, role: row.role, pane: row.pane, ...(row.data ? { data: row.data } : {}) });
-    const confirmed = await store.move(row.session, from, "confirmed");
+    const confirmed = await store.move(row.id, from, "confirmed");
     if (!confirmed) throw new Error(`The launch for ${row.session} changed while it was being confirmed`);
     return confirmed;
   }
   return {
     async launch(request) {
-      // The consumer's rules come first, so a failed prerequisite leaves no row and registers nothing.
-      const spec = await policy.prepare(request);
-      const held = await store.holding(request.session, request.pane);
+      // Everything that can refuse runs here, before any row exists. A refusal changes nothing.
+      const naming = sessionNameProblem(request.session);
+      if (naming) throw new LaunchRefused(naming);
+      if (request.task.trim() === "" || request.task.includes("\n")) throw new LaunchRefused("The task must be one non-empty line");
+      registry.validate(request.session, request.role, { ...request.data, herdrPaneId: request.pane });
+      const held = await store.holding(request.session, request.task, request.pane);
       if (held) throw new LaunchRefused(blockedBy(held, request));
-      const conflict = liveConflict(request, await herdr.readServer());
-      if (conflict) throw new LaunchRefused(conflict);
-      const reserved = await store.reserve({ session: request.session, pane: request.pane, kind: spec.kind, role: request.role,
-        ...(request.data ? { data: request.data } : {}), reservedAt: now().toISOString() });
+      const spec = await policy.prepare(request);
+      const [server, pane, registeredPane] = await Promise.all([herdr.readServer(), herdr.readPane(request.pane), registry.registeredPane(request.session)]);
+      const refusal = refusalBeforeReserve(request, spec, server, pane, registeredPane);
+      if (refusal) throw new LaunchRefused(refusal);
+      const reservedAt = now();
+      const reserved = await store.reserve({
+        session: request.session, task: request.task, profile: request.profile, pane: request.pane, worktree: spec.worktree, briefFile: request.briefFile,
+        kind: spec.kind, role: request.role, ...(request.data ? { data: request.data } : {}),
+        reservedAt: reservedAt.toISOString(), deadlineAt: new Date(reservedAt.getTime() + spec.timeoutMs + spec.marginMs).toISOString(),
+      });
       if (!reserved.created) throw new LaunchRefused(blockedBy(reserved.row, request));
       const row = reserved.row;
-      const starting = await store.move(row.session, ["reserved"], "starting");
+      const starting = await store.move(row.id, ["reserved"], "starting");
       if (!starting) throw await uncertain(row, "the launch changed before it started");
       try {
         await herdr.startAgent({ name: request.session, kind: spec.kind, pane: request.pane, args: spec.args, timeoutMs: spec.timeoutMs });
@@ -78,10 +91,20 @@ export function createLauncher(options: { store: LaunchStore; herdr: LaunchHerdr
       return exclusive(session, async () => {
         const row = await store.get(session);
         if (!row || row.state === "released") throw new LaunchRefused(`There is no open launch for ${session}`);
-        if (row.state === "confirmed") return { row, adopted: false, reason: "already confirmed" };
+        const server = await herdr.readServer();
+        if (row.state === "confirmed") {
+          const present = server.agents.some((agent) => agent.paneId === row.pane);
+          return present ? { row, adopted: false, reason: "already confirmed" }
+            : { row, adopted: false, reason: `The launch is confirmed but pane ${row.pane} is empty. If the agent is gone, release the launch` };
+        }
         if (row.state !== "uncertain") throw new LaunchRefused(`The launch for ${session} is ${row.state}; wait for it, or restart the service to settle it`);
-        const recovery = recoveryFor(row, await herdr.readServer());
-        if (recovery.kind === "wait") return { row, adopted: false, reason: recovery.reason };
+        const recovery = recoveryFor(row, server);
+        if (recovery.kind === "wait") {
+          const after = recovery.empty ? Date.parse(row.deadlineAt) > now().getTime()
+            ? `. It can be released after ${row.deadlineAt}, once the start can no longer be running, if no agent appears`
+            : `. If you are sure none started, release the launch` : "";
+          return { row, adopted: false, reason: `${recovery.reason}${after}` };
+        }
         try {
           return { row: await confirm(row, ["uncertain"]), adopted: true };
         } catch (error) {
@@ -94,9 +117,9 @@ export function createLauncher(options: { store: LaunchStore; herdr: LaunchHerdr
         if (!input.confirmNoAgent) throw new LaunchRefused("Releasing a launch needs the confirmation that no agent runs in its pane");
         const row = await store.get(session);
         if (!row || row.state === "released") throw new LaunchRefused(`There is no open launch for ${session}`);
-        const agent = (await herdr.readServer()).agents.find((candidate) => candidate.paneId === row.pane);
-        if (agent) throw new LaunchRefused(`An agent is running in pane ${row.pane}; recover the launch instead of releasing it`);
-        const released = await store.move(session, ["uncertain", "confirmed"], "released", "released after the pane was found empty");
+        const problem = releaseProblem(row, await herdr.readServer(), now());
+        if (problem) throw new LaunchRefused(problem);
+        const released = await store.move(row.id, ["uncertain", "confirmed"], "released", "released after the pane was found empty");
         if (!released) throw new LaunchRefused(`The launch for ${session} is ${row.state} and cannot be released`);
         return released;
       });

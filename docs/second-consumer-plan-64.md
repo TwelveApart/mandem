@@ -164,7 +164,7 @@ can also be released, once its agent is gone, so a finished session name can be 
   prerequisite leaves no row; no registration before confirm.
 - [x] Launch store (SQLite, with its contract tests), launch use case, port, Herdr adapter call.
 - [x] CLI and HTTP surface (`mandem launch`, `POST /launches`, `--launch-config`), README, plan update.
-- [ ] Review of #76, rules 1 to 6 above: failing tests first (including `kill -9` during a start and a
+- [x] Review of #76, rules 1 to 6 above: failing tests first (including `kill -9` during a start and a
   second service on one database, as real processes), then the code, README and plan update.
 
 ## Part 4: background service

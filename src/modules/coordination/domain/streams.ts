@@ -16,7 +16,8 @@ export type StopRecord = NewStopRecord & { version: 1; generation: number };
 export type ObservableState = "working" | "idle" | "done";
 export type ActivityState = { kind: ObservableState | "blocked" } | { kind: "unknown"; raw: string };
 export type SessionState = ActivityState | { kind: "missing" | "ambiguous" | "identity-mismatch" | "unregistered" };
-export interface LiveAgent { paneId: string; name?: string; state: ActivityState; }
+/** An agent Herdr reports. `kind` is the provider (claude, codex), as Herdr names it. */
+export interface LiveAgent { paneId: string; name?: string; kind?: string; state: ActivityState; }
 export interface StreamDelivery { version: 1; owner: string; message: PlaneMessage; }
 export type DeliveryStatus = { delivery: "unresolved" }
   | { delivery: "routed"; owner: string; messageId: string; acknowledged: boolean };
