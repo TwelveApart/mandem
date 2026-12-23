@@ -1,4 +1,4 @@
-/** @fileoverview Herdr pane operations scoped to Mandem labels in one workspace. */
+/** @fileoverview Herdr pane and agent operations across every workspace, with ownership by Mandem label. */
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { parseLiveAgent } from "../domain/stream-values";
@@ -6,8 +6,8 @@ import type { LiveAgent } from "../domain/streams";
 import type { PaneQueueIo } from "../application/ports/pane-queue";
 
 interface HerdrOptions {
-  parentPaneId: string;
-  workspaceId: string;
+  /** The pane that a new pane is split from. Only launching needs it; reading, waking and closing do not. */
+  parentPaneId?: string;
   run?: (args: string[]) => unknown;
   runAsync?: (args: string[]) => Promise<unknown>;
 }
@@ -52,28 +52,30 @@ export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
     return map;
   }
   function readMap(): Record<string, string> {
-    return paneMap(run(["pane", "list", "--workspace", options.workspaceId]));
+    return paneMap(run(["pane", "list"]));
   }
   return {
     readMap,
     async readMapAsync() {
-      return paneMap(await runAsync(["pane", "list", "--workspace", options.workspaceId]));
+      return paneMap(await runAsync(["pane", "list"]));
     },
     async readActivity() {
       const response = result(await runAsync(["agent", "list"]));
       if (!Array.isArray(response.agents)) throw new Error("Invalid Herdr agent list");
       const map = await this.readMapAsync();
-      return response.agents.filter(agent => record(agent) && agent.workspace_id === options.workspaceId).map(agent => {
+      return response.agents.map(agent => {
         if (!record(agent) || typeof agent.pane_id !== "string" || typeof agent.agent_status !== "string") throw new Error("Invalid Herdr agent activity");
         const label = Object.keys(map).find(session => map[session] === agent.pane_id);
         return parseLiveAgent({ paneId: agent.pane_id, state: agent.agent_status, ...(label ? { name: label } : agent.name !== undefined ? { name: agent.name } : {}) });
       });
     },
     async launchPane(request) {
+      const parentPaneId = options.parentPaneId;
+      if (!parentPaneId) throw new Error("Launching a pane needs a parent pane to split; start the service in a Herdr pane or configure one");
       const existing = readMap()[request.label];
       if (existing && !request.fresh) return existing;
       if (existing) run(["pane", "close", existing]);
-      const args = ["pane", "split", options.parentPaneId, "--direction", "down"];
+      const args = ["pane", "split", parentPaneId, "--direction", "down"];
       if (request.cwd) args.push("--cwd", request.cwd);
       args.push("--no-focus");
       const split = result(run(args));

@@ -1,78 +1,98 @@
-/** @fileoverview Herdr adapter contract using a fake command boundary. */
+/** @fileoverview Herdr adapter contract against a fake that returns real Herdr response shapes. */
 import { describe, expect, it } from "vitest";
 import { createHerdrPaneIo } from "../infrastructure/herdr-pane";
+import { fakeHerdr, type FakeAgent } from "./fakes/herdr";
 
-function fakeHerdr() {
-  const panes = new Map<string, { pane_id: string; label?: string }>([["w1:p1", { pane_id: "w1:p1", label: "user-pane" }]]);
-  const calls: string[][] = [];
-  let next = 2;
-  let failRun = false;
-  return {
-    calls, panes,
-    failNextRun() { failRun = true; },
-    run(args: string[]): unknown {
-      calls.push(args);
-      const [group, command, id, value] = args;
-      if(group === "agent" && command === "prompt") return { result: { type: "agent_prompted" } };
-      if(command === "list") return { result: { panes: [...panes.values()], type: "pane_list" } };
-      if(command === "split") {
-        const pane = { pane_id: `w1:p${next++}` };
-        panes.set(pane.pane_id, pane);
-        return { result: { pane, type: "pane_split" } };
-      }
-      if(command === "rename") { panes.get(id!)!.label = value; return { result: {} }; }
-      if(command === "close") { panes.delete(id!); return { result: {} }; }
-      if(command === "run") {
-        if(failRun) { failRun = false; throw new Error("shell unavailable"); }
-        return { result: {} };
-      }
-      throw new Error(`Unexpected command ${args}`);
-    },
-  };
-}
+const claude = (paneId: string, extra: Partial<FakeAgent> = {}): FakeAgent => ({ paneId, kind: "claude", status: "idle", ...extra });
+const codex = (paneId: string, extra: Partial<FakeAgent> = {}): FakeAgent => ({ paneId, kind: "codex", status: "working", ...extra });
 
 describe("Herdr panes", () => {
   it("reuses live labeled panes, refreshes snapshots after restart, and kills only owned panes", async () => {
-    const fake = fakeHerdr();
-    const io = createHerdrPaneIo({ parentPaneId: "w1:p1", workspaceId: "w1", run: fake.run });
+    const fake = fakeHerdr([claude("w1:p1", { label: "user-pane", name: "user-agent" })]);
+    const io = createHerdrPaneIo({ parentPaneId: "w1:p1", run: fake.run });
     const request = { window: "agents" as const, label: "engineer", command: "printf ready", cwd: "/tmp/space dir", fresh: false };
-    expect(await io.launchPane(request)).toBe("w1:p2");
-    expect(await io.launchPane(request)).toBe("w1:p2");
-    const restored = createHerdrPaneIo({ parentPaneId: "w1:p1", workspaceId: "w1", run: fake.run });
-    expect(restored.readMap()).toEqual({ engineer: "w1:p2" });
+    const first = await io.launchPane(request);
+    expect(await io.launchPane(request)).toBe(first);
+    const restored = createHerdrPaneIo({ parentPaneId: "w1:p1", run: fake.run });
+    expect(restored.readMap()).toEqual({ engineer: first });
     await restored.killPane("user-pane");
-    expect(fake.panes.has("w1:p1")).toBe(true);
-    expect(await io.launchPane({ ...request, fresh: true })).toBe("w1:p3");
-    expect(fake.panes.has("w1:p2")).toBe(false);
-    await restored.wake("w1:p3", "session:engineer", "7");
+    expect(fake.closed).toEqual([]);
+    const second = await io.launchPane({ ...request, fresh: true });
+    expect(second).not.toBe(first);
+    expect(fake.closed).toEqual([first]);
+    await restored.wake("w1:p1", "session:engineer", "7");
     await restored.killPane("engineer");
     await restored.killPane("engineer");
     expect(restored.readMap()).toEqual({});
     expect(fake.calls).toContainEqual(["pane", "split", "w1:p1", "--direction", "down", "--cwd", "/tmp/space dir", "--no-focus"]);
-    expect(fake.calls).toContainEqual(["agent", "prompt", "w1:p3", "Mandem message 7 is waiting on session:engineer. Read and acknowledge it through mandem msg inbox/ack."]);
+    expect(fake.prompts).toEqual([{ target: "w1:p1", text: "Mandem message 7 is waiting on session:engineer. Read and acknowledge it through mandem msg inbox/ack." }]);
   });
 
   it("cleans up a newly split pane when launch fails", async () => {
-    const fake = fakeHerdr();
-    const io = createHerdrPaneIo({ parentPaneId: "w1:p1", workspaceId: "w1", run: fake.run });
-    fake.failNextRun();
+    const fake = fakeHerdr([claude("w1:p1")]);
+    const failing = (args: string[]): unknown => {
+      if (args[1] === "run") throw new Error("shell unavailable");
+      return fake.run(args);
+    };
+    const io = createHerdrPaneIo({ parentPaneId: "w1:p1", run: failing });
     await expect(io.launchPane({ window: "agents", label: "broken", command: "bad", fresh: true })).rejects.toThrow("shell unavailable");
     expect(io.readMap()).toEqual({});
-    expect(fake.panes.size).toBe(1);
+    expect(fake.closed).toHaveLength(1);
   });
 
-  it("rejects malformed Herdr responses rather than guessing pane IDs", async () => {
-    const io = createHerdrPaneIo({ parentPaneId: "w1:p1", workspaceId: "w1", run: () => ({result:{}}) });
+  it("rejects malformed Herdr responses rather than guessing pane IDs", () => {
+    const io = createHerdrPaneIo({ parentPaneId: "w1:p1", run: () => ({ result: {} }) });
     expect(() => io.readMap()).toThrow("Herdr");
+  });
+
+  it("says why it cannot launch when it has no parent pane, and still reads and kills", async () => {
+    const fake = fakeHerdr([claude("w2:p1")], [{ paneId: "w2:p2", label: "mandem:engineer" }]);
+    const io = createHerdrPaneIo({ run: fake.run });
+    await expect(io.launchPane({ window: "agents", label: "new", command: "x", fresh: true })).rejects.toThrow(/parent pane/u);
+    expect(io.readMap()).toEqual({ engineer: "w2:p2" });
+    await io.killPane("engineer");
+    expect(fake.closed).toEqual(["w2:p2"]);
   });
 });
 
-it("reads asynchronous activity only in its workspace and resolves owned session labels", async () => {
-  const io = createHerdrPaneIo({ parentPaneId: "w1:p1", workspaceId: "w1", runAsync: async args => args[0] === "agent"
-    ? { result: { agents: [
-      { pane_id: "w1:p2", workspace_id: "w1", name: "provider-name", agent_status: "idle" },
-      { pane_id: "w2:p2", workspace_id: "w2", name: "engineer", agent_status: "working" },
-    ] } }
-    : { result: { panes: [{ pane_id: "w1:p2", label: "mandem:engineer" }] } } });
-  expect(await io.readActivity()).toEqual([{ paneId: "w1:p2", name: "engineer", state: { kind: "idle" } }]);
+describe("Herdr in every workspace", () => {
+  const world = () => fakeHerdr(
+    [
+      claude("w3J:p1", { name: "builder-a", status: "working" }),
+      codex("w3K:p2", { name: "builder-b" }),
+      claude("w3M:p2", { name: "provider-name", label: "mandem:builder-c", status: "blocked" }),
+      claude("w3N:p1", { status: "done" }),
+      codex("w3P:p1", { name: "weird", status: "unknown" }),
+    ],
+    [{ paneId: "w3J:p4" }, { paneId: "w3X:p1", label: "someone-elses-label" }],
+  );
+
+  it("reads agents of every workspace, whatever the agent kind or state, and prefers an owned label as the name", async () => {
+    const fake = world();
+    const io = createHerdrPaneIo({ run: fake.run, runAsync: fake.runAsync });
+    expect(await io.readActivity()).toEqual([
+      { paneId: "w3J:p1", name: "builder-a", state: { kind: "working" } },
+      { paneId: "w3K:p2", name: "builder-b", state: { kind: "working" } },
+      { paneId: "w3M:p2", name: "builder-c", state: { kind: "blocked" } },
+      { paneId: "w3N:p1", state: { kind: "done" } },
+      { paneId: "w3P:p1", name: "weird", state: { kind: "unknown", raw: "unknown" } },
+    ]);
+    expect(fake.calls.filter((call) => call.includes("--workspace"))).toEqual([]);
+  });
+
+  it("finds owned panes in every workspace and closes only those", async () => {
+    const fake = world();
+    const io = createHerdrPaneIo({ run: fake.run });
+    expect(io.readMap()).toEqual({ "builder-c": "w3M:p2" });
+    await io.killPane("someone-elses-label");
+    await io.killPane("builder-a");
+    expect(fake.closed).toEqual([]);
+    await io.killPane("builder-c");
+    expect(fake.closed).toEqual(["w3M:p2"]);
+  });
+
+  it("refuses a duplicate owned label across workspaces", () => {
+    const fake = fakeHerdr([claude("w1:p1", { label: "mandem:dup" }), claude("w2:p1", { label: "mandem:dup" })]);
+    expect(() => createHerdrPaneIo({ run: fake.run }).readMap()).toThrow(/Duplicate Herdr pane label: dup/u);
+  });
 });

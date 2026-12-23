@@ -20,6 +20,7 @@ import type { ReviewPolicy } from "../domain/reviews";
 import { loadReviewConfiguration } from "../infrastructure/review-command-effects";
 import { createStreamMonitor } from "../application/stream-monitor";
 import { createHerdrPaneIo } from "../infrastructure/herdr-pane";
+import { matchLiveAgent } from "../domain/live-agents";
 export { openCoordinationStores };
 export * from "../infrastructure/coord-client";
 
@@ -37,7 +38,7 @@ export interface CoordinationServerOptions {
   slots?: { repository: string; template: SlotTemplate; consumer: SlotConsumer };
   reviewConfigPath?: string;
   reviews?: { policy: ReviewPolicy; effects: ReviewEffects };
-  herdr?: false | { parentPaneId: string; workspaceId: string; run?: (args: string[]) => unknown; runAsync?: (args: string[]) => Promise<unknown> };
+  herdr?: false | { parentPaneId?: string; run?: (args: string[]) => unknown; runAsync?: (args: string[]) => Promise<unknown> };
 }
 
 export function startCoordinationServer(options: CoordinationServerOptions = {}) {
@@ -55,8 +56,7 @@ export function startCoordinationServer(options: CoordinationServerOptions = {})
   chmodSync(databasePath, 0o600);
   const subscriptions = createSubscriptions();
   const herdrOptions = options.herdr === false ? undefined : options.herdr ?? (
-    process.env.HERDR_ENV === "1" && process.env.HERDR_PANE_ID && process.env.HERDR_WORKSPACE_ID
-      ? { parentPaneId: process.env.HERDR_PANE_ID, workspaceId: process.env.HERDR_WORKSPACE_ID } : undefined);
+    process.env.HERDR_ENV === "1" ? { ...(process.env.HERDR_PANE_ID ? { parentPaneId: process.env.HERDR_PANE_ID } : {}) } : undefined);
   const paneIo = herdrOptions ? createHerdrPaneIo(herdrOptions) : undefined;
   const paneQueue = paneIo ? createPaneQueue(paneIo) : undefined;
   let wakeFailures = 0;
@@ -70,9 +70,15 @@ export function startCoordinationServer(options: CoordinationServerOptions = {})
       await new Promise<void>(resolve => setTimeout(resolve, 0));
       try {
         const registered = await stores.sessionStore.get(session);
-        const paneId = registered?.data?.herdrPaneId ?? (await paneIo.readMapAsync())[session];
-        if (typeof paneId === "string") await paneIo.wake(paneId, message.topic, message.id);
-        else if (message.type === "stream.need") throw new Error("Stream owner has no registered or owned Herdr pane; register --pane before relying on wakes");
+        const registeredPane = typeof registered?.data?.herdrPaneId === "string" ? registered.data.herdrPaneId : undefined;
+        const match = matchLiveAgent(await paneIo.readActivity(), { session, ...(registeredPane ? { paneId: registeredPane } : {}) });
+        if (match.kind === "found") await paneIo.wake(match.agent.paneId, message.topic, message.id);
+        else if (registeredPane || message.type === "stream.need") {
+          throw new Error(match.kind === "ambiguous"
+            ? `More than one live Herdr agent is named ${session}; rename one so a wake reaches the right agent`
+            : registeredPane ? `Registered Herdr pane ${registeredPane} is not a live agent; register the session again with --pane`
+              : "Stream owner has no live Herdr agent with its name or registered pane; name the agent after the session or register --pane before relying on wakes");
+        }
       } catch (error) {
         wakeFailures++;
         lastWakeError = `Message ${message.id} for ${session}: ${error instanceof Error ? error.message : String(error)}`;

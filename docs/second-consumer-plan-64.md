@@ -45,19 +45,19 @@ pane commands. Nothing was prompted, renamed, closed or moved.
 
 Change `herdr-pane.ts`, the wake path in `composition.ts`, `stream-monitor.ts` and their tests.
 
-- [ ] Add `tests/fakes/herdr.ts`: a fake Herdr that returns the real response shapes above for several
+- [x] Add `tests/fakes/herdr.ts`: a fake Herdr that returns the real response shapes above for several
   workspaces, a Claude and a Codex agent, a blocked agent, an unnamed agent, a pane with no agent and
   an owned `mandem:` pane. Tests only; no live Herdr.
-- [ ] Failing tests first: activity across workspaces; an owned label as the session name; mixed
+- [x] Failing tests first: activity across workspaces; an owned label as the session name; mixed
   agent kinds; a wake to a session in another workspace by registered pane and by name; a wake that
   refuses a missing, ambiguous or mismatched agent and names it; `kill` closes only owned panes; a
   duplicate owned label is an error; launch without a parent pane says why.
-- [ ] Domain: `matchLiveAgent`, used by the stream monitor and the wake path.
-- [ ] Adapter: list panes and agents on the whole server; make `workspaceId` go away; make the parent
+- [x] Domain: `matchLiveAgent`, used by the stream monitor and the wake path.
+- [x] Adapter: list panes and agents on the whole server; make `workspaceId` go away; make the parent
   pane optional.
-- [ ] Composition: wake through the same match; start Herdr when `HERDR_ENV=1` without needing a
+- [x] Composition: wake through the same match; start Herdr when `HERDR_ENV=1` without needing a
   workspace variable.
-- [ ] README: the Herdr section describes the identity rule and ownership.
+- [x] README: the Herdr section describes the identity rule and ownership.
 
 ## Part 3: safe launch
 
@@ -89,5 +89,8 @@ copy text, names or paths from it, and call it "the second consumer" in anything
 
 ## Current result
 
-Part 1 is merged. Part 2 is in progress. Next step: write the failing tests for part 2 against the
-fake in `tests/fakes/herdr.ts`.
+Part 1 is merged. Part 2 is implemented and in review as the pull request for branch
+`feat/any-workspace-64`. The unit tests for the adapter and the match rule were written and seen to
+fail first. The four service-level tests in `any-workspace.bun.test.ts` were written with the
+change. Next step: after part 2 merges, read RoughPatch #766 and #767, update the part 3 section of
+this plan, then write the failing tests for the launch reservation.
