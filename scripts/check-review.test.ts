@@ -44,7 +44,7 @@ function client(fixture: Fixture = {}): GitClient {
         return { exitCode: 0, output: `${fixture.remote ?? issueCommit}\trefs/issues/${issueId}\n` };
       }
       if (command === `rev-list refs/issues/${issueId}`) return { exitCode: 0, output: `${[...ownCommits].reverse().join("\n")}\n` };
-      if (command === "rev-list --glob=refs/issues/* --grep=Mandem-Review:") return { exitCode: 0, output: `${[...allCommits].reverse().join("\n")}\n` };
+      if (command === `rev-list --grep=Mandem-Review: ${fixture.remote ?? issueCommit}`) return { exitCode: 0, output: `${[...allCommits].reverse().join("\n")}\n` };
       const read = /^cat-file commit (\d{40})$/u.exec(command);
       if (read) {
         const message = messages[Number(read[1]) - 1];
@@ -68,7 +68,7 @@ describe("check review", () => {
   });
 
   it("refuses when the issue ref was not pushed", async () => {
-    await expect(assertCleanReview(request, client({ remote: "8".repeat(40) }))).rejects.toThrow(/differ/);
+    await expect(assertCleanReview(request, client({ remote: "8".repeat(40) }))).rejects.toThrow(/missing|on origin/u);
   });
 
   it("refuses a review of another head, a missing review and a changes-required review", async () => {
@@ -103,7 +103,7 @@ describe("check review", () => {
     await expect(assertCleanReview(lower, client())).resolves.toBeDefined();
   });
 
-  it("refuses when a different issue holds a newer changes-required record for the same head", async () => {
+  it("refuses when a different issue holds a changes-required record for the same head", async () => {
     const otherIssue = "11538b56-bd63-42c2-8242-87ac7a76d35d";
     const blocked = serializeReviewEvidence({ ...evidence, issueId: otherIssue, verdict: "changes-required", reviewerSession: "reviewer-66" });
     await expect(assertCleanReview(request, client({ others: [blocked] }))).rejects.toThrow(/another issue/);
@@ -116,5 +116,17 @@ describe("check review", () => {
     await expect(
       assertCleanReview(request, client({ history: [serializeReviewEvidence(evidence), `Round 2\n\n${blocked}`] })),
     ).rejects.toThrow(/malformed/);
+  });
+
+  it("says what to do next when the issue ref differs from origin or does not exist", async () => {
+    await expect(assertCleanReview(request, client({ remote: "8".repeat(40) }))).rejects.toThrow(/git issue merge origin.*git push origin refs\/issues\//u);
+  });
+
+  it("does not describe cross-issue records as newer, and says how to clear them", async () => {
+    const otherIssue = "11538b56-bd63-42c2-8242-87ac7a76d35d";
+    const blocked = serializeReviewEvidence({ ...evidence, issueId: otherIssue, verdict: "changes-required", reviewerSession: "reviewer-66" });
+    const failure = await assertCleanReview(request, client({ others: [blocked] })).catch((error: unknown) => error);
+    expect(String(failure)).toMatch(/Record a clean review of this head in that issue, or fix the change and review the new head/u);
+    expect(String(failure)).not.toMatch(/newer/u);
   });
 });

@@ -79,8 +79,9 @@ function ancestry(git: GitClient): (ancestor: string, descendant: string) => Pro
  * does not fetch these refs, and the scan below reads only local refs. When the command cannot be sure
  * that no changes-required record exists, it refuses and names the ref and commit that made it unsure.
  */
-async function assertIssueRefsMatchOrigin(git: GitClient, isAncestor: (ancestor: string, descendant: string) => Promise<boolean>): Promise<void> {
+async function assertIssueRefsMatchOrigin(git: GitClient, isAncestor: (ancestor: string, descendant: string) => Promise<boolean>): Promise<readonly string[]> {
   const listing = output(await git.run(["ls-remote", "origin", "refs/issues/*"]), "origin issue refs");
+  const tips: string[] = [];
   for (const line of listing.split("\n").filter(Boolean)) {
     const [remoteCommit, reference] = line.split(/\s+/u);
     if (!remoteCommit || !reference) throw new ReviewCheckError(`origin issue ref line is not readable: ${line}`);
@@ -98,22 +99,20 @@ async function assertIssueRefsMatchOrigin(git: GitClient, isAncestor: (ancestor:
     if (!contained) {
       throw new ReviewDeniedError(`origin's commit ${remoteCommit} of ${reference} is not in this checkout's copy; run git issue merge origin and try again`);
     }
+    tips.push(remoteCommit);
   }
+  return tips;
 }
 
 /**
  * Requires a pushed native issue ref whose newest review record for the exact head is clean. The record
  * format rejects a reviewer who is listed as an author, so a clean result also means the reviewer
- * did not write the change. The repository must be the one that origin names. A newer changes-required
- * record for the same head in any other issue also refuses the merge.
+ * did not write the change. The repository must be the one that origin names. Other issues are read at
+ * origin's commit, so an unpushed record in them neither blocks nor clears anything. Any other issue
+ * whose newest record for the same head asks for changes also refuses the merge.
  */
 export async function assertCleanReview(request: ReviewRequest, git: GitClient): Promise<CleanReview> {
   await assertOriginRepository(git, request.target.repository);
-  const reference = `refs/issues/${request.issueId}`;
-  const localHead = output(await git.run(["rev-parse", reference]), "local native issue ref");
-  const remoteLine = output(await git.run(["ls-remote", "origin", reference]), "remote native issue ref");
-  if (remoteLine.split(/\s+/u)[0] !== localHead) throw new ReviewDeniedError("local and remote native issue refs differ");
-
   const isAncestor = ancestry(git);
   const denyEvidenceError = async <T>(work: Promise<T>): Promise<T> => {
     try {
@@ -124,17 +123,35 @@ export async function assertCleanReview(request: ReviewRequest, git: GitClient):
     }
   };
 
-  await assertIssueRefsMatchOrigin(git, isAncestor);
+  const tips = await assertIssueRefsMatchOrigin(git, isAncestor);
+
+  const reference = `refs/issues/${request.issueId}`;
+  const local = await git.run(["rev-parse", "--verify", "--quiet", reference]);
+  if (local.exitCode !== 0 || local.output.trim() === "") {
+    throw new ReviewDeniedError(`${reference} is not on origin and not in this checkout; check the issue ID, then run git issue merge origin`);
+  }
+  const localHead = local.output.trim();
+  const remoteLine = output(await git.run(["ls-remote", "origin", reference]), "remote native issue ref");
+  const remoteHead = remoteLine.split(/\s+/u)[0] ?? "";
+  if (remoteHead !== localHead) {
+    throw new ReviewDeniedError(
+      `${reference} is at ${localHead} here and ${remoteHead === "" ? "missing" : `at ${remoteHead}`} on origin. ` +
+        `Run git issue merge origin, then git push origin ${reference} if this checkout is ahead.`,
+    );
+  }
 
   const own = await readCommits(git, [reference], "native issue history");
   const selected = await denyEvidenceError(selectReviewEvidence(own, request, isAncestor));
   if (!selected) throw new ReviewDeniedError(`no clean review is recorded for head ${request.target.head_sha}`);
   if (!selected.clean) throw new ReviewDeniedError("the newest review of this head requires changes");
 
-  const everywhere = await readCommits(git, ["--glob=refs/issues/*", "--grep=Mandem-Review:"], "review records in all issues");
+  const everywhere = await readCommits(git, ["--grep=Mandem-Review:", ...tips], "review records in all issues");
   const blocking = await denyEvidenceError(findBlockingReview(everywhere, request.target, isAncestor));
   if (blocking) {
-    throw new ReviewDeniedError(`another issue (${blocking.evidence.issueId}) records a newer review of this head that requires changes`);
+    throw new ReviewDeniedError(
+      `another issue (${blocking.evidence.issueId}) has a newest record for this head that asks for changes. ` +
+        "Record a clean review of this head in that issue, or fix the change and review the new head.",
+    );
   }
   return { reviewCommit: selected.commit, reviewerSession: selected.evidence.reviewerSession };
 }

@@ -226,4 +226,41 @@ describe("blocking review in any issue", () => {
     const found = await findBlockingReview([{ commit: "1".repeat(40), message: renamed }], evidence.target, async () => true);
     expect(found).toMatchObject({ clean: false });
   });
+
+  describe("a record that cannot be parsed", () => {
+    const base = serializeReviewEvidence({ ...evidence, verdict: "changes-required", reviewerSession: "reviewer-66" });
+    const head = evidence.target.head_sha;
+    const shapes: Record<string, string> = {
+      "a short head": base.replace(head, head.slice(0, 7)),
+      "an uppercase head": base.replace(head, head.toUpperCase()).replace('verdict: "changes-required"', 'verdict: "changes-required"\nstray: 1'),
+      "no head": base.replace(/ {2}head_sha: .*\n/u, ""),
+    };
+    const otherFull = base.replace(head, "c".repeat(40)).replace("reviewer_session", "stray: 1\nreviewer_session");
+
+    for (const [name, message] of Object.entries(shapes)) {
+      it(`refuses when it has ${name}`, async () => {
+        await expect(selectReviewEvidence([{ commit: "1".repeat(40), message }], evidence, async () => true)).rejects.toThrow(/malformed review commit 1{40}/u);
+        await expect(findBlockingReview([{ commit: "1".repeat(40), message }], evidence.target, async () => true)).rejects.toThrow(/malformed review commit 1{40}/u);
+        await expect(selectReviewEvidence([{ commit: "1".repeat(40), message: `Heading\n${message}` }], evidence, async () => true)).rejects.toThrow(/malformed/u);
+      });
+    }
+
+    it("is skipped only when it names a different full 40-character head", async () => {
+      await expect(selectReviewEvidence([{ commit: "1".repeat(40), message: otherFull }], evidence, async () => true)).resolves.toBeUndefined();
+      await expect(findBlockingReview([{ commit: "1".repeat(40), message: otherFull }], evidence.target, async () => true)).resolves.toBeUndefined();
+      const both = `${otherFull}\nalso ${head}\n`;
+      await expect(selectReviewEvidence([{ commit: "1".repeat(40), message: both }], evidence, async () => true)).rejects.toThrow(/malformed/u);
+    });
+
+    it("tells the reader what to do next", async () => {
+      await expect(selectReviewEvidence([{ commit: "1".repeat(40), message: shapes["no head"] ?? "" }], evidence, async () => true)).rejects.toThrow(/review of the new head/u);
+      await expect(
+        selectReviewEvidence(
+          [{ commit: "1".repeat(40), message: serializeReviewEvidence(evidence) }, { commit: "2".repeat(40), message: serializeReviewEvidence({ ...evidence, reviewerSession: "reviewer-66" }) }],
+          evidence,
+          async () => false,
+        ),
+      ).rejects.toThrow(/record the verdict again/u);
+    });
+  });
 });

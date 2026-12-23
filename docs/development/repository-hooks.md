@@ -32,6 +32,6 @@ origin` names. The command refuses a missing or unpushed record and a record tha
 refuses a reviewer listed as an author and a pull request head that differs from the reviewed head. It
 also refuses when any other native issue's newest record for this head asks for changes, when an issue
 ref on origin is missing or behind in this checkout (run `git issue merge origin`), and when a
-malformed record mentions this head. It then asks GitHub to merge only if the head still matches.
+malformed record names this head or names no full head. It reads other issues at origin's commit. It then asks GitHub to merge only if the head still matches.
 GitHub also requires `repository-quality` to pass. The operator does not approve individual merges.
 `.agents/OPERATING.md` has the full rule, including how to clear each refusal.

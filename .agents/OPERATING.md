@@ -193,12 +193,17 @@ these cases, and each refusal names the ref or commit that made it unsure:
 
 - An issue ref on origin is missing from this checkout, or this checkout's copy does not contain
   origin's commit. Run `git issue merge origin` and try again.
-- Any other native issue whose newest record for this head asks for changes. The command does not
-  compare the time of records across issues. Clear it by recording a clean review of that head in that
-  issue, or by fixing the change and getting a review of the new head.
-- A malformed record that mentions this head, in any issue. A malformed record blocks only the head it
-  names. Read the commit. Then fix the change and get a review of the new head, so that the old head
-  never merges. Never rewrite issue history.
+- The issue ref of the work is not at the same commit on origin. Run `git issue merge origin`, then
+  `git push origin refs/issues/<uuid>` if this checkout is ahead.
+- Any other native issue whose newest record for this head asks for changes. The command reads other
+  issues at origin's commit, so an unpushed record there neither blocks nor clears anything, and it does
+  not compare the time of records across issues. Clear it by recording and pushing a clean review of
+  that head in that issue, or by fixing the change and getting a review of the new head.
+- Records of one issue that Git cannot order. Merge the refs, then record the verdict again.
+- A malformed record, in any issue, that names this head in any form, names no full 40-character head,
+  or names this head and another. A malformed record that names only a different full 40-character head
+  is skipped. A malformed record blocks only the head it names. Read the commit. Then fix the change and
+  get a review of the new head, so that the old head never merges. Never rewrite issue history.
 
 The merge command trusts the session names in the record and cannot check who wrote the change.
 The orchestrating agent is responsible for naming every author session accurately.

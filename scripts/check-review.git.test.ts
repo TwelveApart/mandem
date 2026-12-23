@@ -56,6 +56,15 @@ function record(issueId: string, message: string): string {
   return commit;
 }
 
+/** Appends a commit to a local issue ref in a consumer clone without pushing it. */
+function recordLocally(path: string, issueId: string, message: string): void {
+  const reference = `refs/issues/${issueId}`;
+  const parent = git(path, "rev-parse", "--verify", reference);
+  const tree = execFileSync("git", ["mktree"], { cwd: path, input: "", encoding: "utf8" }).trim();
+  const commit = execFileSync("git", ["commit-tree", tree, "-p", parent], { cwd: path, input: message, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@e.x", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@e.x" } }).trim();
+  git(path, "update-ref", reference, commit);
+}
+
 function consumer(fetch: readonly string[]): string {
   const path = join(directory, `consumer-${fetch.length}-${Math.random().toString(36).slice(2)}`);
   git(directory, "clone", "-q", remote, path);
@@ -130,5 +139,37 @@ describe("review check against real Git", () => {
     record(issueA, serializeReviewEvidence(changes({ target: { ...clean.target, repository: "BrandonJF/mandem" } })));
     const path = consumer([issueA]);
     await expect(assertCleanReview(request, realGit(path))).rejects.toThrow(/changes/u);
+  });
+
+  it("reads other issues at origin's commit, so an unpushed clean record does not clear a pushed changes-required one", async () => {
+    record(issueA, serializeReviewEvidence(clean));
+    record(issueB, serializeReviewEvidence(changes({ issueId: issueB })));
+    const path = consumer([issueA, issueB]);
+    recordLocally(path, issueB, serializeReviewEvidence({ ...clean, issueId: issueB, reviewerSession: "reviewer-3" }));
+    await expect(assertCleanReview(request, realGit(path))).rejects.toThrow(/another issue/u);
+  });
+
+  it("refuses a pushed changes-required record whose head is short or uppercase", async () => {
+    record(issueA, serializeReviewEvidence(clean));
+    const changed = serializeReviewEvidence(changes({}));
+    record(issueA, changed.replace(head, head.slice(0, 7)));
+    await expect(assertCleanReview(request, realGit(consumer([issueA])))).rejects.toThrow(/malformed review commit/u);
+  });
+
+  it("tells a fresh clone with no issue refs to merge them first", async () => {
+    record(issueA, serializeReviewEvidence(clean));
+    await expect(assertCleanReview(request, realGit(consumer([])))).rejects.toThrow(/git issue merge origin/u);
+  });
+
+  it("names the issue ID when it exists neither locally nor on origin", async () => {
+    record(issueB, "Phase: work\n");
+    await expect(assertCleanReview(request, realGit(consumer([issueB])))).rejects.toThrow(new RegExp(`${issueA}.*not on origin.*check the issue ID`, "u"));
+  });
+
+  it("says to push when the local issue ref is ahead of origin", async () => {
+    record(issueA, serializeReviewEvidence(clean));
+    const path = consumer([issueA]);
+    recordLocally(path, issueA, "Phase: work\n");
+    await expect(assertCleanReview(request, realGit(path))).rejects.toThrow(/git push origin refs\/issues\//u);
   });
 });

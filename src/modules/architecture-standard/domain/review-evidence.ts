@@ -157,18 +157,30 @@ function sameTarget(evidence: ReviewEvidence, target: ReviewTarget): boolean {
   return evidence.target.repository.toLowerCase() === target.repository.toLowerCase() || evidence.verdict === "changes-required";
 }
 
+const fullHeadPattern = /(?<![0-9A-Za-z])[0-9A-Fa-f]{40}(?![0-9A-Za-z])/gu;
+
+/** True only when the text names at least one full 40-character commit and none of them is this head. */
+function namesOnlyOtherHeads(message: string, head: string): boolean {
+  const named = (message.match(fullHeadPattern) ?? []).map((value) => value.toLowerCase());
+  return named.length > 0 && !named.includes(head.toLowerCase());
+}
+
 /**
- * Parses a review comment for the given head. Returns undefined for a comment that is not a record, or
- * that is malformed and does not mention the head. A malformed record that mentions the head throws,
- * because it may be a changes-required verdict that cannot be read.
+ * Parses a review comment for the given head. Returns undefined for a comment that is not a record. A
+ * comment that cannot be parsed is skipped only when it names a different full 40-character head. In any
+ * other case (a short or uppercase head, no head, or this head) it throws, because it may be a
+ * changes-required verdict for this head that cannot be read.
  */
 function recordFor(commit: ReviewCommit, head: string): ReviewEvidence | undefined {
   if (classify(commit.message).kind === "ignore") return undefined;
   try {
     return parseReviewEvidence(commit.message);
   } catch (error: unknown) {
-    if (!commit.message.includes(head)) return undefined;
-    throw new ReviewEvidenceError(`malformed review commit ${commit.commit}: ${error instanceof Error ? error.message : "invalid content"}`);
+    if (namesOnlyOtherHeads(commit.message, head)) return undefined;
+    throw new ReviewEvidenceError(
+      `malformed review commit ${commit.commit}: ${error instanceof Error ? error.message : "invalid content"}. ` +
+        "Read that commit. A malformed record blocks only the head it names, so fix the change and get a review of the new head; never rewrite issue history.",
+    );
   }
 }
 
@@ -183,7 +195,7 @@ async function newest(
     if (descendsFromAll.every(Boolean)) candidates.push(candidate);
   }
   const selected = candidates.length === 1 ? candidates[0] : undefined;
-  if (!selected) throw new ReviewEvidenceError("matching review records have incomparable newest commits");
+  if (!selected) throw new ReviewEvidenceError("matching review records have incomparable newest commits. Merge the issue refs with git issue merge origin, then record the verdict again.");
   return { ...selected, clean: selected.evidence.verdict === "clean" };
 }
 
