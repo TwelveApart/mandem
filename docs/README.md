@@ -15,3 +15,4 @@ index for local documents and child directories.
 
 - [Slot refill](./slot-refill-plan-58.md) tracks deterministic queue selection, typed-stop release and consumer effects for issue #58.
 - [Repair designation](./repair-designation-plan-58.md) tracks exact failing-main/P0/PR authority and consumer effects for issue #58.
+- [Second consumer](./second-consumer-plan-64.md) tracks parts 2 to 4 of issue #64: any workspace, safe launch and a background service.

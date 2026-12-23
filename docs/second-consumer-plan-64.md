@@ -1,0 +1,93 @@
+# Second consumer on Mandem (issue #64, parts 2 to 4)
+
+The operator approved the plan in #64 on 2026-12-23. This one living plan covers parts 2, 3 and 4.
+It uses the lean delivery exception that #58 used: affected tests, the exact-head local quality
+reporter, and one independent review per pull request, with no clean-room plan review rounds. Part 1
+is merged (#65, #72). Each part is one pull request, in order, from `main`.
+
+The second consumer opens one Herdr workspace per builder, runs three or four builders at once, and
+mixes Claude and Codex agents. Its coordinating session runs elsewhere. Mandem must find, observe and
+wake those sessions without being in their workspace.
+
+## Facts checked against real Herdr (read-only, 2026-12-23)
+
+I ran `herdr workspace list`, `herdr pane list`, `herdr agent list` and the `--help` of the agent and
+pane commands. Nothing was prompted, renamed, closed or moved.
+
+- `herdr pane list` and `herdr agent list` with no `--workspace` list every workspace on the server.
+  Both answer `{ "id", "result": { "type", "panes" | "agents" } }`.
+- Pane IDs are workspace-qualified (`w3J:p4`). Closed pane IDs are not reused. A moved pane gets a
+  new ID, so a stored pane ID can go stale, and it then fails instead of reaching another agent.
+- An agent record has `pane_id`, `workspace_id`, `agent` (`claude` or `codex` here), `agent_status`
+  (`idle`, `working`, `done`, `blocked`, `unknown`), `agent_session`, `terminal_title` and an optional
+  `name` and `interactive_ready`. A pane that holds no agent has no `agent` and status `unknown`.
+- A pane has a `label` only after `herdr pane rename`. That is how Mandem marks a pane it owns, as
+  `mandem:<label>`. An agent `name` is separate, unique among live agents on the server, and follows
+  the pane's current occupant.
+- `herdr agent prompt`, `agent get` and the other agent commands take a pane ID or a unique live
+  agent name. They need no workspace argument.
+
+## Decisions
+
+- **One identity rule.** A registered session is matched to a live agent by its registered pane ID
+  when it has one, and otherwise by agent name equal to the session name. Two matches are ambiguous.
+  A name that differs from the session name is an identity mismatch. The stream monitor already does
+  this. Part 2 moves the rule into one domain function that the monitor and the wake path both use.
+  This keeps #62's direction: the session registry is the single agent identity.
+- **Ownership is the label.** Mandem owns a pane only when its label starts with `mandem:`, in any
+  workspace. `kill` closes only owned panes. A duplicate owned label across workspaces is an error.
+- **No dependence on the service's own pane or workspace.** The adapter takes no workspace. Its parent
+  pane is optional and used only to launch a new pane. Part 4 runs the service outside a Herdr pane.
+- **Registered ID must still be live.** A wake to a stale pane ID fails and names the session. The
+  message stays in the inbox, as before.
+
+## Part 2: any workspace
+
+Change `herdr-pane.ts`, the wake path in `composition.ts`, `stream-monitor.ts` and their tests.
+
+- [ ] Add `tests/fakes/herdr.ts`: a fake Herdr that returns the real response shapes above for several
+  workspaces, a Claude and a Codex agent, a blocked agent, an unnamed agent, a pane with no agent and
+  an owned `mandem:` pane. Tests only; no live Herdr.
+- [ ] Failing tests first: activity across workspaces; an owned label as the session name; mixed
+  agent kinds; a wake to a session in another workspace by registered pane and by name; a wake that
+  refuses a missing, ambiguous or mismatched agent and names it; `kill` closes only owned panes; a
+  duplicate owned label is an error; launch without a parent pane says why.
+- [ ] Domain: `matchLiveAgent`, used by the stream monitor and the wake path.
+- [ ] Adapter: list panes and agents on the whole server; make `workspaceId` go away; make the parent
+  pane optional.
+- [ ] Composition: wake through the same match; start Herdr when `HERDR_ENV=1` without needing a
+  workspace variable.
+- [ ] README: the Herdr section describes the identity rule and ownership.
+
+## Part 3: safe launch
+
+Read first: TwelveApart/roughpatch#767 and #766, and the RoughPatch checkout, read only. #766 records
+a launch that returned a timeout although the engineer had started. A blind retry would put two
+builders on one task. The second consumer's launcher already reserves a send before sending; do not
+copy text, names or paths from it, and call it "the second consumer" in anything published.
+
+- Reserve a launch in SQLite before starting it. Record what happened. After an uncertain result,
+  check for a running agent with the part 2 match before any retry. Never retry blindly.
+- The consumer supplies its agent kind, model, worktree rules, trust checks and brief through a small
+  configuration and adapters. Mandem starts nothing without it.
+- Detail follows after the evidence is read. Update this section before writing code.
+
+## Part 4: background service
+
+- Run as a user service that starts at boot and reconnects to Herdr when Herdr returns. Remove the
+  `HERDR_ENV` requirement. `mandem health` reports a missing Herdr connection as a problem; #63 records
+  that it reports `ok: true` today.
+- Each consumer gets its own port and database. Coordinate the installer parts with #63.
+- No live service is started or installed by a builder. The coordinating session installs it with the
+  operator.
+- Detail follows after parts 2 and 3. Update this section before writing code.
+
+## Surprises and decisions log
+
+- 2026-12-23: the existing wake reads a registered pane ID without checking that it is live, and the
+  existing activity read drops every agent outside the service's workspace. Part 2 repairs both.
+
+## Current result
+
+Part 1 is merged. Part 2 is in progress. Next step: write the failing tests for part 2 against the
+fake in `tests/fakes/herdr.ts`.
