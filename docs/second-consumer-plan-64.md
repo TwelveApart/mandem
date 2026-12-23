@@ -284,15 +284,19 @@ Nothing was started, stopped or changed. The one real server was untouched.
      unreadable or invalid file stops the install. `--no-launch` installs a service that never starts agents:
      `POST /launches` answers 503 and it takes no lock. `install` also reads the other `mandem-*.service`
      units and refuses a database that another unit already names. Systemd restarts are safe because the
-     lock dies with the old process; a new process that cannot get it exits at once and systemd retries.
+     lock dies with the old process. A new process that cannot get the lock retries for about a second and then
+     exits, so the unit sets `RestartSec` longer than that and `Restart=on-failure`, and a refused claim
+     never spins. The lock is on the database's real path, so `install` compares real paths when it checks
+     other units. `DATABASE.owner` is never copied by a backup, never restored, and never deleted while the
+     unit runs; `remove --delete-data` names it with the database and deletes it only after stopping the unit.
      The older pane launch (`POST /panes/launch`) is not a launch row and is not covered by the lock. The
      README says so, and a consumer that needs the guarantee uses `mandem launch`.
    - *Profiles.* The file is read when the service starts, so a bad profile fails the start and the
      journal says why, not the first launch. A change takes effect at the next restart. `update` validates
      the file again before it restarts anything and backs the file up with the database.
-   - *Deadlines.* A restart settles `reserved` and `starting` rows to `uncertain` and keeps each row's
+   - *Deadlines.* A restart settles `starting` rows to `uncertain` and keeps each row's
      stored deadline, so a restart never shortens the wait before a release. `update`, `rollback`, `remove`
-     and a plain restart refuse while any launch is `reserved` or `starting`: the caller waiting on it would
+     and a plain restart refuse while any launch is `starting`: the caller waiting on it would
      lose its answer, and the row would turn `uncertain`. They print the rows and deadlines, and `--force`
      overrides. They also print `uncertain` launches and when each can be released.
    - *Herdr away.* `recover` and `release` read Herdr. When it is unreachable they fail and say so; an
@@ -300,9 +304,14 @@ Nothing was started, stopped or changed. The one real server was untouched.
      `confirmed` launches are gone. `mandem service status` lists confirmed launches whose pane is empty,
      so the operator can release them. Nothing releases a launch by itself.
    - *Backups and launches.* A database restored from a backup does not know the launches made after the
-     backup, and the live-agent checks only catch a launch into an occupied pane, not a second pane for the
-     same task. So `rollback` and the restore commands first print the launches in the current database that
+     backup and the registrations made after it, and the live-agent and registry checks only catch an occupied
+     pane or a registered session on the stream, not a second pane for a stream that the restored database
+     has never heard of. So `rollback` and the restore commands first print the launches in the current database that
      the backup lacks, and say to check Herdr for those agents before starting the unit.
+   - *Labels and launches.* A launch refuses a pane that carries another session's label and judges names
+     by the same label owner that rule 6 gives the service. With `mandem[NAME]:` labels the launch checks
+     read that scheme, the same parser, and a legacy `mandem:` label is still seen. A test launches into a
+     pane labelled for another session under both schemes.
    - *Health.* A launching service adds `launches: {starting, uncertain, earliestRelease}` to `/health`.
      `ok` does not change: an uncertain launch needs a person, but it is not a fault. `mandem service
      status` prints it.
@@ -376,7 +385,7 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
     never on a pane that holds a working agent: `mandem launch` with a harmless profile. Expect `confirmed`,
     the agent named like the session, and `mandem launches` showing the row. Then close the pane and run
     `mandem launch release`; expect it to be refused until the deadline has passed, then to succeed.
-13. Before every update, run `mandem launches`. Expect no `reserved` or `starting` row; if there is one, wait,
+13. Before every update, run `mandem launches`. Expect no `starting` row; if there is one, wait,
     or have the operator decide on `--force`.
 14. Hand the consumer its URL and name: `MANDEM_COORD_URL`, and `mandem[NAME]:` for labels.
 
@@ -394,10 +403,10 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
 
 ## Current result
 
-Parts 1 and 2 are merged (#65, #73). Part 3 is in review as #76 at b765c9d (branch `feat/safe-launch-64`).
-Part 4 has its rules written above, including how it keeps the part 3 lock, profiles and start deadlines
-true across a restart. It is on branch `feat/background-service-64`, which has been brought up to date with
-the part 3 branch; its pull request waits until #76 merges. No part 4 code exists yet.
+Parts 1 and 2 are merged (#65, #73). Part 3 is in review as #76 (branch `feat/safe-launch-64`), round 2 fixed
+at 00193af. Part 4 has its rules written above, including how it keeps the part 3 lock, profiles, stream
+rule and start deadlines true across a restart. It is on branch `feat/background-service-64`, which has been
+brought up to date with the part 3 branch; its pull request waits until #76 merges. No part 4 code exists yet.
 
 Next step: build the fake Herdr's down and up modes and write the failing tests for rules 1 to 4. Open no
 pull request until #76 has merged.
