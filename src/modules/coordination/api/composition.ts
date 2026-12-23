@@ -32,6 +32,7 @@ import { loadLaunchPolicy } from "../infrastructure/launch-config";
 import { prepareRegistration } from "../infrastructure/session-routes";
 export { openCoordinationStores };
 export * from "../infrastructure/coord-client";
+export { serveOptions } from "../infrastructure/serve-options";
 
 export function defaultDatabasePath(): string {
   return process.env.MANDEM_COORD_DB ?? join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "mandem", "coordination.sqlite");

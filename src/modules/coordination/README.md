@@ -20,6 +20,13 @@ The service binds only to `127.0.0.1:8991`. It stores data in
 `~/.local/state/mandem/coordination.sqlite`. Override with `--db PATH` or
 `MANDEM_COORD_DB`. Override the listener with `--port`; clients use `MANDEM_COORD_URL`
 or `COORD_SERVICE_PORT`. All clients for one consumer must use the same service.
+A second consumer runs its own service: `mandem serve --consumer NAME --port PORT` (`NAME` is a lowercase
+letter, then up to 31 lowercase letters, digits or hyphens). A named service has no default port, so
+`--port` is required, and port 8991 is refused because it belongs to the existing consumer. Its database
+is `$XDG_STATE_HOME/mandem/consumers/NAME/coordination.sqlite` unless `--db` says otherwise, and its pane
+labels are `mandem[NAME]:SESSION`. A service without a name is the existing consumer's, unchanged: port
+8991 (or `COORD_SERVICE_PORT`), its own database and `mandem:SESSION` labels. At most one service on a
+Herdr server should be unnamed.
 Stop with SIGINT/SIGTERM; restart with the same database path. Back up the SQLite
 database while stopped, including any remaining `-wal` file.
 
@@ -39,12 +46,42 @@ The initial slice retains messages indefinitely; the owner must monitor disk spa
 
 ## Herdr
 
-Start the service inside a Herdr pane to enable pane launch, kill and delivery wakes.
+The service needs no pane and no `HERDR_*` variable. Herdr is on unless `--no-herdr` says otherwise. The
+`herdr` command is `--herdr-command PATH`, then `HERDR_BIN_PATH`, then `herdr` on the `PATH`; a unit's `PATH`
+does not hold it, so a service names it by absolute path. The socket is `--herdr-socket PATH`, or Herdr's own
+default. Run inside a pane, the pane's `HERDR_PANE_ID` is still the parent that the older pane launch splits.
+
+**Connection and health.** The service never exits for want of Herdr. It keeps a state, `connected` or
+`disconnected`, from `herdr status server --json` every 5 seconds and from every Herdr call, and picks Herdr up
+again when it returns, with no restart. `GET /health` reports `herdr` as `connected`, `disconnected` or
+`disabled` (`--no-herdr`), with `herdrSince`, `herdrReason` (no server running, command not found, timeout, not
+compatible), `pendingWakes` and `oldestPendingWake`. When Herdr is expected and disconnected, `ok` is `false` and
+the answer is HTTP 503, so `mandem health` exits non-zero. This changes the existing consumer too: a service
+started without `--no-herdr` now answers 503 when Herdr is missing, where it used to answer `ok: true`. A service
+that must run without Herdr says `--no-herdr`. A service with a launch configuration adds `launches`
+(`starting`, `uncertain`, and `earliestRelease`, the first time an uncertain launch can be released); an
+uncertain launch needs a person but is not a fault, so it does not change `ok`. While Herdr is away, `launch
+recover` and `launch release` fail with HTTP 503 and say so: an unreachable Herdr is never read as an empty pane.
+
+**Wakes missed while Herdr is away are kept.** A wake that fails is stored in the database (`pending_wakes`)
+and shown in `/health`. Each time the connection becomes `connected`, and when the service starts, every
+pending wake is tried once, oldest first. A pending wake is dropped, without a prompt, when its message has been
+acknowledged or its session is no longer registered. One that fails again stays for the next reconnect, and
+nothing loops. A pending wake has no time limit and no timer: it waits until the next reconnect or restart,
+and a wake that failed while Herdr was connected (a stale pane, a missing agent) waits for the same. The message
+itself stays in the inbox either way.
+
+**Labels.** One function maps a label to its owner, and reads, kills, launches, the duplicate check, the wake
+rule and the launch's label check all use it. A named service owns only `mandem[NAME]:SESSION` labels and the
+unnamed one only `mandem:SESSION`, so two services on one server never close each other's panes. Agent names
+are unique on a Herdr server: two consumers must not give two agents one session name, so a consumer prefixes
+its names. A launch already refuses a name that a live agent has.
+
 The adapter lists panes and agents on the whole Herdr server, so sessions in any workspace
 are found, observed and woken. It needs no workspace. Only launching a pane needs a parent
 pane, which is the service's own pane when it runs in one. A launch splits without changing
-focus and labels the new pane `mandem:SESSION`. Mandem owns a pane only when its label
-starts with `mandem:`, in any workspace, and rediscovers those labels after restart. The
+focus and labels the new pane `mandem:SESSION` (`mandem[NAME]:SESSION` for a named service). Mandem owns a pane
+only when its label starts with the service's own prefix, in any workspace, and rediscovers those labels after restart. The
 existing `window` request field remains accepted for compatibility; a launched pane stays
 in the parent pane's workspace and tab. `fresh: true` replaces an existing owned pane. Only
 owned labels can be killed. Two owned panes with one label are ambiguous: launching or killing

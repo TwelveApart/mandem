@@ -54,7 +54,7 @@ test("health says connected when Herdr answers, with the time and no problem", a
   const response = await f.healthResponse();
   expect(response.status).toBe(200);
   expect(await response.json()).toMatchObject({ ok: true, herdr: "connected", pendingWakes: 0, wakeFailures: 0 });
-  expect((await f.health()).herdrSince).toEqual(expect.any(String));
+  expect((await f.health()).herdrSince).toEqual(expect.stringContaining("T"));
 });
 
 test("a service with Herdr switched off says disabled and stays ok", async () => {
@@ -81,7 +81,7 @@ test("a wake missed while Herdr is away is kept, shown in health, and delivered 
   await f.post("/sessions/register", { session: "eng", role: "engineer", data: { herdrPaneId: "w1:p1" } });
   expect((await f.post("/messages", { topic: "session:eng", type: "handoff", subject: "#64", sender: "orchestrator" })).status).toBe(201);
   await f.until(async () => (await f.health()).pendingWakes === 1);
-  expect(await f.health()).toMatchObject({ pendingWakes: 1, oldestPendingWake: expect.any(String) });
+  expect(await f.health()).toMatchObject({ pendingWakes: 1, oldestPendingWake: expect.stringContaining("T") });
   expect(f.herdr.prompts).toEqual([]);
   f.herdr.setDown(false);
   await f.until(() => f.herdr.prompts.length === 1);
@@ -122,7 +122,7 @@ test("a launch that is uncertain is counted in health, with the time it can be r
   const launched = await f.post("/launches", f.body());
   expect(launched.status).toBe(409);
   const health = await f.health();
-  expect(health).toMatchObject({ ok: true, launches: { starting: 0, uncertain: 1, earliestRelease: expect.any(String) } });
+  expect(health).toMatchObject({ ok: true, launches: { starting: 0, uncertain: 1, earliestRelease: expect.stringContaining("T") } });
 });
 
 test("recover and release while Herdr is away fail and say so; they never read the away Herdr as an empty pane", async () => {

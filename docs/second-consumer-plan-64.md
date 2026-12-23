@@ -228,10 +228,12 @@ Nothing was started, stopped or changed. The one real server was untouched.
    with its own reason. There is no cached failure: the next probe or call tries again, so a Herdr that
    returns is picked up without a restart.
 3. **Wakes missed while disconnected are not lost.** A wake that fails is recorded in SQLite
-   (`pending_wakes`: message ID, topic, first failure, attempts) and removed when it succeeds or the
-   message is acknowledged. When the state changes to `connected`, each pending wake is tried once,
+   (`pending_wakes`: message ID, topic, type, first failure, attempts, last error) and removed when it succeeds,
+   when the message is acknowledged, or when its session is no longer registered; a retry skips those without
+   a prompt. When the state changes to `connected`, each pending wake is tried once,
    oldest first. A restart of the service counts as a reconnect. Nothing loops: a wake that fails again
-   stays pending for the next reconnect, and shows in health.
+   stays pending for the next reconnect, and shows in health. A pending wake has no timer and no time limit:
+   it waits until the next reconnect or restart, and the README says so.
 4. **Health tells the truth.** `/health` reports `herdr` as `"connected"`, `"disconnected"` or
    `"disabled"`, with `herdrSince`, `herdrReason` and `pendingWakes`. When Herdr is expected and
    `disconnected`, it answers `ok: false` with HTTP 503, so `mandem health` exits non-zero and a
@@ -389,12 +391,12 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
     or have the operator decide on `--force`.
 14. Hand the consumer its URL and name: `MANDEM_COORD_URL`, and `mandem[NAME]:` for labels.
 
-- [ ] Fake Herdr down and up, then the failing tests for rules 1 to 4.
-- [ ] Rules 1 to 4: no environment, connection state and probe, pending wakes, honest health.
-- [ ] Failing tests for rules 5 and 6, then the consumer name, port, database and label owner.
-- [ ] Failing tests for rule 7, then the unit generator, installer, update, rollback and remove.
-- [ ] Failing tests for rule 8, then the launch-file install, the restart guards and the health fields.
-- [ ] README, a note on #63 with the split, plan update.
+- [x] 4a: #77, then the fake Herdr down and up, then the failing tests for rules 1 to 4.
+- [x] 4a: rules 1 to 4: no environment, connection state and probe, pending wakes, honest health.
+- [x] 4a: failing tests for rules 5 and 6, then the consumer name, port, database and label owner.
+- [ ] 4b: failing tests for rule 7, then the unit generator, installer, update, rollback and remove.
+- [ ] 4b: failing tests for rule 8, then the launch-file install, the restart guards and the health fields.
+- [x] 4a: README and plan update for the service. [ ] 4b: the note on #63 with the split.
 
 ## Surprises and decisions log
 
@@ -407,7 +409,8 @@ Parts 1 and 2 are merged (#65, #73). Part 3 is merged as #76 (60ae2c1). Part 4 h
 including how it keeps the part 3 lock, profiles, stream rule and start deadlines true across a restart. It is
 on branch `feat/background-service-64`, built in two pull requests: 4a, the service without a pane (rules 1
 to 6 and the parts of rule 8 that live in the service), then 4b, install, update, rollback and remove.
-The last launch edges of #77 are fixed first, in 4a. Pull request 4a is in progress.
+The last launch edges of #77 are fixed first, in 4a. Pull request 4a is built and in review; 4b waits for it.
 
-Next step: build the fake Herdr's down and up modes and write the failing tests for rules 1 to 4. Open no
-pull request until #76 has merged.
+Next step: when 4a is merged, look for a smaller 4b before building it, and propose leaving to #63 any piece
+that the first installation on one machine does not need (rollback, remove with `--delete-data`, the backup
+comparison). Change this plan first if the design changes.
