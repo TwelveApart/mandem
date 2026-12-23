@@ -74,16 +74,60 @@ Change `herdr-pane.ts`, the wake path in `composition.ts`, `stream-monitor.ts` a
 
 ## Part 3: safe launch
 
-Read first: TwelveApart/roughpatch#767 and #766, and the RoughPatch checkout, read only. #766 records
-a launch that returned a timeout although the engineer had started. A blind retry would put two
-builders on one task. The second consumer's launcher already reserves a send before sending; do not
-copy text, names or paths from it, and call it "the second consumer" in anything published.
+Evidence read, read only: TwelveApart/roughpatch#766 and #767, the RoughPatch engineer launcher, the
+second consumer's launcher, and `herdr agent start --help` (Herdr 0.9.x).
 
-- Reserve a launch in SQLite before starting it. Record what happened. After an uncertain result,
-  check for a running agent with the part 2 match before any retry. Never retry blindly.
-- The consumer supplies its agent kind, model, worktree rules, trust checks and brief through a small
-  configuration and adapters. Mandem starts nothing without it.
-- Detail follows after the evidence is read. Update this section before writing code.
+What went wrong in #766: the launcher returned a Herdr startup timeout, yet the engineer had started
+in its pane and was working. Afterwards a lookup by name failed, because the name was lost, and a
+lookup by pane found the working session. The orchestrator restored the name by hand and did not
+launch again. A retry would have put a second builder on one task. The same launcher registers the
+session before it starts the agent, so a failed start leaves a registration behind, and its only
+guard against a double launch is a check of the live list that a timeout makes useless. The second
+consumer's launcher already reserves a send before sending. Part 3 makes that the rule for starts.
+
+Herdr facts: `herdr agent start NAME --kind KIND --pane PANE [--timeout MS] -- ARGS` starts a
+supported agent in an existing pane that is at its shell prompt. "Success means the expected agent
+was detected in the same terminal and is ready for input." The default wait is 30 seconds, the
+maximum 300. It supports Claude and Codex and many other kinds.
+
+### The launch rules: reserve, start, confirm, uncertain, recover
+
+A launch is one row in the SQLite database, keyed by the session name, in one of these states:
+`reserved`, `starting`, `confirmed`, `uncertain`, `released`.
+
+1. **Reserve.** Before anything touches Herdr, check the consumer's prerequisites (trust, worktree,
+   brief file). Then insert the row as `reserved` with the pane, the agent kind and the time. The
+   insert fails if a row for that name is not `released`, or a live agent already has the name or sits
+   in the pane. A failed prerequisite leaves no row. Nothing starts without a row.
+2. **Start.** Move the row to `starting` and call `herdr agent start` once, with the consumer's
+   arguments. Mandem passes the brief by file, not as positional prompt text.
+3. **Confirm.** The launch is confirmed only when Herdr reports success and a live agent in that pane
+   is ready. Then, in one step, name the agent, register the session, and mark the row `confirmed`.
+   Registration happens only here, so a failed start leaves no registration.
+4. **Uncertain.** A timeout, a non-zero exit, output Mandem cannot read, or a crash after `starting`
+   moves the row to `uncertain` (a restart treats a leftover `starting` row as `uncertain`). Mandem
+   never starts again for an `uncertain` row and never retries by itself. Every later launch for that
+   name or pane is refused with the row's state, so a blind retry cannot double-launch.
+5. **Recover.** Recovery is an explicit command that looks first and acts second. It reads the pane,
+   not the name, because the name can be lost. A live agent in the reserved pane is adopted: restore
+   its name, register the session, mark `confirmed`, and launch nothing. A pane at its shell prompt
+   with no agent stays `uncertain` until a person runs `release` and says no agent started; then the
+   row is `released` and a new launch may reserve the name. Anything else, such as a different agent
+   in the pane, is reported and left `uncertain`.
+
+The consumer supplies the agent kind, model arguments, brief file, worktree rules and trust check
+through a small port. Mandem has no default for them and starts nothing without it. The part 4
+service and the CLI both go through this one path.
+
+Open for review: the surface, a `mandem launch` command plus `POST /launches`, and whether `release`
+needs a second person. Settle both with the reviewer before the PR, not in the code.
+
+- [ ] Failing tests first, against the fake Herdr: reserve refuses a second launch; a timeout after
+  the agent started leaves `uncertain` and one agent; recovery adopts it by pane and restores the name;
+  recovery of an empty pane needs `release`; a crash between `starting` and confirm; a failed
+  prerequisite leaves no row; no registration before confirm.
+- [ ] Launch store (SQLite, with its contract tests), launch use case, port, Herdr adapter call.
+- [ ] CLI and HTTP surface, README, plan update.
 
 ## Part 4: background service
 
@@ -108,8 +152,9 @@ copy text, names or paths from it, and call it "the second consumer" in anything
 
 ## Current result
 
-Part 1 is merged. Part 2 is implemented and in review as the pull request for branch
-`feat/any-workspace-64`. The unit tests for the adapter and the match rule were written and seen to
-fail first. The four service-level tests in `any-workspace.bun.test.ts` were written with the
-change. Next step: after part 2 merges, read RoughPatch #766 and #767, update the part 3 section of
-this plan, then write the failing tests for the launch reservation.
+Part 1 is merged. Part 2 is in review as #73 (branch `feat/any-workspace-64`). Part 3 has its launch
+rules written and is on branch `feat/safe-launch-64`, cut from the part 2 branch; its pull request waits
+until #73 merges. No part 3 code exists yet.
+
+Next step: write the failing tests for part 3 listed above, against the fake in `tests/fakes/herdr.ts`
+(extend it with `agent start` and `agent rename`). Open no pull request until #73 has merged.
