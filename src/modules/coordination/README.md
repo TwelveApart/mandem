@@ -48,7 +48,9 @@ starts with `mandem:`, in any workspace, and rediscovers those labels after rest
 existing `window` request field remains accepted for compatibility; a launched pane stays
 in the parent pane's workspace and tab. `fresh: true` replaces an existing owned pane. Only
 owned labels can be killed. Two owned panes with one label are ambiguous: launching or killing
-that label fails, and so does a wake to the session of that name.
+that label fails, and so does a wake or stall check for a session of that name that registered
+no pane. A session that registered a pane is judged by its pane, and its agent is named after
+the pane's label even when another pane shares it.
 
 A message on `session:SESSION` is delivered by one rule with four cases. A session registered
 with `--pane HERDR_PANE_ID` wakes the agent in that pane, whatever its name; the registration
@@ -58,7 +60,8 @@ name equals the session ID. A session that is not registered wakes the agent in 
 `mandem:SESSION` pane. An unregistered name that only a live agent happens to carry wakes
 nobody. Herdr never reuses a closed pane ID, so a stale registration fails. Two matches
 (including two owned panes with the session's label), or an owned pane whose agent exited,
-fail the wake. So does a `stream.need` that finds nobody. A failed wake names the session in
+fail the wake. So does a `stream.need` for a registered session that finds nobody; for a name
+that is not registered and has no owned pane, nothing is woken and nothing is reported. A failed wake names the session in
 `/health`, counts in `wakeFailures` and leaves the message in the inbox. An ordinary message to
 a registered session with no pane and no live agent is not a failure: such a session reads its
 inbox by polling. The agent kind (Claude or Codex) does not matter. A pane or agent record
@@ -67,6 +70,47 @@ with the time it was last seen in `lastHerdrProblemAt`, and does not affect othe
 It is logged when it changes, not on every listing, and it does not clear. A label shared by
 two panes is ambiguous only for that label. Other topics are available through polling and
 SSE. No pane is required for durable delivery. The adapter runs the supplied shell command; Mandem does not select or call a model provider. Adapter tests use a fake Herdr.
+
+## Launching agents
+
+`mandem launch` starts one agent in an existing Herdr pane and never starts it twice. The
+consumer supplies the rules in a configuration file, `mandem serve --launch-config PATH`.
+Mandem has no defaults for them, and without the file `POST /launches` answers 503.
+
+    {"version": 1, "kind": "codex", "args": ["-c", "model_instructions_file={briefFile}", "--cd", "{worktree}"],
+     "trustCheck": ["/path/to/check-trust", "{worktree}"], "timeoutMs": 60000}
+
+`kind` is a Herdr agent kind such as `codex` or `claude`. `args` follow `--` in `herdr agent start`,
+and may use `{session}`, `{pane}`, `{worktree}` and `{briefFile}`. The brief is passed by file, never
+as positional prompt text. `trustCheck` is an optional program that runs in the worktree and must
+exit 0; its standard error is the reason a launch is refused. `timeoutMs` (1000 to 300000) is how
+long Herdr waits for the agent to be ready. The worktree and the brief file must be absolute, the
+worktree a directory and the brief a non-empty file.
+
+    mandem launch --session builder-a --pane w4:p1 --worktree /abs/work --brief-file /abs/work/brief.md --role engineer [--data JSON]
+    mandem launch recover --session builder-a
+    mandem launch release --session builder-a --confirm-no-agent yes
+    mandem launches
+
+A launch is one SQLite row in one of five states, and each step has one rule:
+
+1. **Reserve.** The consumer's rules run first. A failed rule leaves no row and registers nothing.
+   Then the row is written as `reserved`. The write fails if another launch that is not released
+   holds the session name or the pane, or if a live agent already has the name or sits in the pane.
+2. **Start.** The row becomes `starting` and `herdr agent start` runs once.
+3. **Confirm.** When Herdr reports success and the agent is in the pane, Mandem names it,
+   registers the session with `herdrPaneId` and the `--data` you gave (a stream starts a new
+   assignment), and marks the row `confirmed`. Registration happens only here.
+4. **Uncertain.** A timeout, an error, an unreadable answer, a registration failure or a restart
+   in the middle moves the row to `uncertain` (HTTP 409 with the row). Nothing retries it. Every
+   later launch for that session or pane is refused with the row's state, so a blind retry cannot
+   start a second agent.
+5. **Recover or release.** `recover` reads the pane, not the name, because a timed-out start can
+   lose the name. An agent in the pane with no name, or the session's name, is adopted: it is named,
+   registered and confirmed, and nothing is started. A different name, or an empty pane, leaves the
+   row `uncertain` and says why. `release` frees the session and pane after you have checked that
+   no agent runs there; it refuses while one does, and it needs `--confirm-no-agent yes`. A confirmed
+   launch can be released the same way once its agent is gone.
 
 ## Operation and verification
 

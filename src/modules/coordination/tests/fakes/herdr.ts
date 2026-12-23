@@ -6,15 +6,25 @@ export interface FakeAgent {
   readonly kind: "claude" | "codex";
   readonly status: "idle" | "working" | "done" | "blocked" | "unknown";
   /** The unique live agent name, absent when the agent was never named. */
-  readonly name?: string;
+  name?: string;
   /** The pane label, present only after `herdr pane rename`. */
   label?: string;
 }
+
+/**
+ * What `herdr agent start` does next. `timeout-after-start` is what #766 recorded: the agent starts and works,
+ * Herdr reports a timeout, and the agent has lost its name. `fails` starts nothing.
+ */
+export type StartBehavior = "ok" | "timeout-after-start" | "fails";
 
 export interface FakeHerdr {
   readonly calls: string[][];
   readonly prompts: { readonly target: string; readonly text: string }[];
   readonly closed: string[];
+  /** Every `agent start`, as the name, kind, pane and the arguments after `--`. */
+  readonly starts: { readonly name: string; readonly kind: string; readonly pane: string; readonly args: readonly string[]; readonly timeout: string | undefined }[];
+  /** Panes at a shell prompt whose agent can be started, and what the next start does. */
+  setStart(behavior: StartBehavior): void;
   readonly run: (args: string[]) => unknown;
   readonly runAsync: (args: string[]) => Promise<unknown>;
 }
@@ -76,6 +86,8 @@ export function fakeHerdr(
   const calls: string[][] = [];
   const prompts: { target: string; text: string }[] = [];
   const closed: string[] = [];
+  const starts: FakeHerdr["starts"][number][] = [];
+  let startBehavior: StartBehavior = "ok";
   let nextPane = 100;
   const workspaceFilter = (args: string[]): string | undefined => args[args.indexOf("--workspace") + 1];
 
@@ -90,6 +102,27 @@ export function fakeHerdr(
     if (group === "agent" && command === "list") {
       const only = args.includes("--workspace") ? workspaceFilter(args) : undefined;
       return { id: "cli:agent:list", result: { type: "agent_list", agents: [...live.filter((agent) => only === undefined || workspaceOf(agent.paneId) === only).map(agentRecord), ...(malformed.agents ?? [])] } };
+    }
+    if (group === "agent" && command === "start") {
+      const pane = args[args.indexOf("--pane") + 1] ?? "";
+      const kind = args[args.indexOf("--kind") + 1] ?? "";
+      const timeoutAt = args.indexOf("--timeout");
+      const rest = args.indexOf("--") < 0 ? [] : args.slice(args.indexOf("--") + 1);
+      starts.push({ name: target ?? "", kind, pane, args: rest, timeout: timeoutAt < 0 ? undefined : args[timeoutAt + 1] });
+      if (startBehavior === "fails") throw new Error("agent_start_failed: the pane is not at a shell prompt");
+      if (live.some((agent) => agent.paneId === pane)) throw new Error("agent_start_failed: the pane already has an agent");
+      const plainIndex = plain.findIndex((candidate) => candidate.paneId === pane);
+      if (plainIndex >= 0) plain.splice(plainIndex, 1);
+      const lost = startBehavior === "timeout-after-start";
+      live.push({ paneId: pane, kind: kind === "claude" ? "claude" : "codex", status: "idle", ...(lost ? {} : { name: target ?? "" }) });
+      if (lost) throw new Error("agent_start_timeout: the agent was not ready within the time allowed");
+      return { id: "cli:agent:start", result: { type: "agent_started" } };
+    }
+    if (group === "agent" && command === "rename") {
+      const found = live.find((agent) => agent.paneId === target || agent.name === target);
+      if (!found) throw new Error(`agent_not_found: ${target}`);
+      found.name = value;
+      return { id: "cli:agent:rename", result: { type: "agent_renamed" } };
     }
     if (group === "agent" && command === "prompt") {
       const found = live.find((agent) => agent.paneId === target || agent.name === target);
@@ -119,5 +152,5 @@ export function fakeHerdr(
     if (group === "pane" && command === "run") return { id: "cli:pane:run", result: { type: "pane_run" } };
     throw new Error(`Unexpected Herdr command ${args.join(" ")}`);
   };
-  return { calls, prompts, closed, run, runAsync: async (args) => run(args) };
+  return { calls, prompts, closed, starts, setStart: (behavior) => { startBehavior = behavior; }, run, runAsync: async (args) => run(args) };
 }

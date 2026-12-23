@@ -10,9 +10,9 @@ interface HerdrOptions {
   /** The pane that a new pane is split from. Only launching needs it; reading, waking and closing do not. */
   parentPaneId?: string;
   run?: (args: string[]) => unknown;
-  runAsync?: (args: string[]) => Promise<unknown>;
-  /** Called once for each entry of a listing that is skipped because it cannot be read. */
-  onProblem?: (message: string) => void;
+  runAsync?: (args: string[], timeoutMs?: number) => Promise<unknown>;
+  /** Called once per listing, with every entry that was skipped because it cannot be read. Not called when there are none. */
+  onProblems?: (messages: string[]) => void;
 }
 
 
@@ -28,30 +28,32 @@ function runHerdr(args: string[]): unknown {
   return JSON.parse(execFileSync("herdr", args, { encoding: "utf8", timeout: 10_000 }));
 }
 const execFileAsync = promisify(execFile);
-async function runHerdrAsync(args: string[]): Promise<unknown> {
+async function runHerdrAsync(args: string[], timeoutMs = 10_000): Promise<unknown> {
   if (process.env.HERDR_ENV !== "1") throw new Error("Herdr requires a managed pane (HERDR_ENV=1)");
-  const { stdout } = await execFileAsync("herdr", args, { encoding: "utf8", timeout: 10_000 });
+  const { stdout } = await execFileAsync("herdr", args, { encoding: "utf8", timeout: timeoutMs });
   return JSON.parse(stdout);
 }
 
 export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
   wake(paneId: string, topic: string, id: string): Promise<void>;
   readServer(): Promise<LiveServer>;
+  startAgent(input: { name: string; kind: string; pane: string; args: readonly string[]; timeoutMs: number }): Promise<void>;
+  renameAgent(paneId: string, name: string): Promise<void>;
 } {
   const run = options.run ?? runHerdr;
   const runAsync = options.runAsync ?? (options.run ? async (args: string[]) => options.run!(args) : runHerdrAsync);
   const prefix = "mandem:";
-  const problem = options.onProblem ?? ((message: string) => console.error(`mandem: ${message}`));
+  const report = options.onProblems ?? ((messages: string[]) => { for (const message of messages) console.error(`mandem: ${message}`); });
   /** Panes by owned label. A pane or label that cannot be read is skipped and reported, never fatal. */
-  function ownedPanes(value: unknown): Record<string, string[]> {
+  function ownedPanes(value: unknown, problems: string[]): Record<string, string[]> {
     const response = result(value);
     if (!Array.isArray(response.panes)) throw new Error("Invalid Herdr pane list");
     const owned: Record<string, string[]> = Object.create(null);
     for (const pane of response.panes) {
-      if (!record(pane) || typeof pane.pane_id !== "string") { problem("Skipped a Herdr pane record that cannot be read"); continue; }
+      if (!record(pane) || typeof pane.pane_id !== "string") { problems.push("Skipped a Herdr pane record that cannot be read"); continue; }
       if (typeof pane.label !== "string" || !pane.label.startsWith(prefix)) continue;
       const label = pane.label.slice(prefix.length);
-      if (label.trim() === "") { problem(`Skipped Herdr pane ${pane.pane_id}: its mandem: label is blank`); continue; }
+      if (label.trim() === "") { problems.push(`Skipped Herdr pane ${pane.pane_id}: its mandem: label is blank`); continue; }
       (owned[label] ??= []).push(pane.pane_id);
     }
     return owned;
@@ -63,7 +65,10 @@ export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
     return panes?.[0];
   }
   function readOwned(): Record<string, string[]> {
-    return ownedPanes(run(["pane", "list"]));
+    const problems: string[] = [];
+    const owned = ownedPanes(run(["pane", "list"]), problems);
+    if (problems.length > 0) report(problems);
+    return owned;
   }
   function readMap(): Record<string, string> {
     const map: Record<string, string> = Object.create(null);
@@ -76,18 +81,28 @@ export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
       const [agentList, paneList] = await Promise.all([runAsync(["agent", "list"]), runAsync(["pane", "list"])]);
       const response = result(agentList);
       if (!Array.isArray(response.agents)) throw new Error("Invalid Herdr agent list");
-      const owned = ownedPanes(paneList);
+      const problems: string[] = [];
+      const owned = ownedPanes(paneList, problems);
       const agents: LiveAgent[] = [];
       for (const agent of response.agents) {
         try {
           if (!record(agent) || typeof agent.pane_id !== "string" || typeof agent.agent_status !== "string") throw new Error("not an agent record");
-          const label = Object.keys(owned).find(session => owned[session]!.length === 1 && owned[session]![0] === agent.pane_id);
+          // An agent takes the label of its own pane even when another pane shares the label, so a registered pane is judged by its pane.
+          const label = Object.keys(owned).find(session => owned[session]!.includes(agent.pane_id as string));
           agents.push(parseLiveAgent({ paneId: agent.pane_id, state: agent.agent_status, ...(label ? { name: label } : agent.name !== undefined ? { name: agent.name } : {}) }));
         } catch (error) {
-          problem(`Skipped a Herdr agent record that cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+          problems.push(`Skipped a Herdr agent record that cannot be read: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
+      if (problems.length > 0) report(problems);
       return { agents, owned };
+    },
+    async startAgent(input) {
+      // Herdr waits up to --timeout for the agent to be ready; give the command a little longer than that.
+      await runAsync(["agent", "start", input.name, "--kind", input.kind, "--pane", input.pane, "--timeout", String(input.timeoutMs), "--", ...input.args], input.timeoutMs + 5_000);
+    },
+    async renameAgent(paneId, name) {
+      await runAsync(["agent", "rename", paneId, name]);
     },
     async launchPane(request) {
       const parentPaneId = options.parentPaneId;

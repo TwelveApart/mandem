@@ -21,6 +21,10 @@ import { loadReviewConfiguration } from "../infrastructure/review-command-effect
 import { createStreamMonitor } from "../application/stream-monitor";
 import { createHerdrPaneIo } from "../infrastructure/herdr-pane";
 import { wakeRoute } from "../domain/live-agents";
+import { createLauncher } from "../application/launcher";
+import type { LaunchPolicy } from "../application/ports/launch-effects";
+import { loadLaunchPolicy } from "../infrastructure/launch-config";
+import { prepareRegistration } from "../infrastructure/session-routes";
 export { openCoordinationStores };
 export * from "../infrastructure/coord-client";
 
@@ -38,12 +42,16 @@ export interface CoordinationServerOptions {
   slots?: { repository: string; template: SlotTemplate; consumer: SlotConsumer };
   reviewConfigPath?: string;
   reviews?: { policy: ReviewPolicy; effects: ReviewEffects };
-  herdr?: false | { parentPaneId?: string; run?: (args: string[]) => unknown; runAsync?: (args: string[]) => Promise<unknown> };
+  /** A consumer's launch configuration file. Without it, or an injected policy, nothing can be launched. */
+  launchConfigPath?: string;
+  launchPolicy?: LaunchPolicy;
+  herdr?: false | { parentPaneId?: string; run?: (args: string[]) => unknown; runAsync?: (args: string[], timeoutMs?: number) => Promise<unknown> };
 }
 
 export function startCoordinationServer(options: CoordinationServerOptions = {}) {
   if (options.reviewConfigPath && options.reviews) throw new Error("Choose a review config file or injected review adapters");
   if (options.slotConfigPath && options.slots) throw new Error("Choose a slot config file or injected slot consumer");
+  if (options.launchConfigPath && options.launchPolicy) throw new Error("Choose a launch config file or an injected launch policy");
   if (options.repairConfigPath && options.repairs) throw new Error("Choose a repair config file or injected repair consumer");
   const repairOptions = options.repairConfigPath ? loadRepairConfiguration(options.repairConfigPath) : options.repairs;
   const slotOptions = options.slotConfigPath ? loadSlotConfiguration(options.slotConfigPath) : options.slots;
@@ -58,12 +66,25 @@ export function startCoordinationServer(options: CoordinationServerOptions = {})
   const herdrOptions = options.herdr === false ? undefined : options.herdr ?? (
     process.env.HERDR_ENV === "1" ? { ...(process.env.HERDR_PANE_ID ? { parentPaneId: process.env.HERDR_PANE_ID } : {}) } : undefined);
   let lastHerdrProblem: { message: string; at: string } | undefined;
-  const paneIo = herdrOptions ? createHerdrPaneIo({ ...herdrOptions, onProblem: message => {
-    // Every listing repeats the same problem, so log only when it changes. The time is when it was last seen.
-    if (lastHerdrProblem?.message !== message) console.error(`mandem: ${message}`);
-    lastHerdrProblem = { message, at: (options.now?.() ?? new Date()).toISOString() };
+  let lastProblemSet = "";
+  const paneIo = herdrOptions ? createHerdrPaneIo({ ...herdrOptions, onProblems: messages => {
+    // Every listing repeats the same problems, so log only when the set of problems changes. The time is when they were last seen.
+    const key = JSON.stringify([...messages].sort());
+    if (key !== lastProblemSet) for (const message of messages) console.error(`mandem: ${message}`);
+    lastProblemSet = key;
+    lastHerdrProblem = { message: messages.join("; "), at: (options.now?.() ?? new Date()).toISOString() };
   } }) : undefined;
   const paneQueue = paneIo ? createPaneQueue(paneIo) : undefined;
+  const launchPolicy = options.launchConfigPath ? loadLaunchPolicy(options.launchConfigPath) : options.launchPolicy;
+  if (launchPolicy && !paneIo) throw new Error("Launching needs Herdr; start the service with Herdr enabled");
+  const launcher = launchPolicy && paneIo ? createLauncher({
+    store: stores.launchStore, herdr: paneIo, policy: launchPolicy, now: options.now,
+    registry: { async register({ session, role, pane, data }) {
+      await stores.sessionStore.register({ session, role, data: prepareRegistration(session, role, { ...data, herdrPaneId: pane }) });
+    } },
+  }) : undefined;
+  // A launch that was reserved or starting when the last process stopped cannot be trusted. This runs before any request.
+  void launcher?.settleAfterRestart();
   let wakeFailures = 0;
   let lastWakeError: string | undefined;
   const wakes = new Set<Promise<void>>();
@@ -101,7 +122,7 @@ export function startCoordinationServer(options: CoordinationServerOptions = {})
     slotChecks.add(check); void check.finally(() => slotChecks.delete(check));
   } : undefined });
   const reviewDispatcher = reviewOptions ? createReviewDispatcher({ store: stores.reviewStore, ...reviewOptions }) : undefined;
-  const handler = createCoordServiceRequestHandler({ ...stores, subscriptions, paneQueue, streamMonitor, reviewDispatcher, slotDispatcher, repairDispatcher,
+  const handler = createCoordServiceRequestHandler({ ...stores, subscriptions, paneQueue, streamMonitor, reviewDispatcher, slotDispatcher, repairDispatcher, launcher,
     paneReader: paneQueue ? () => paneQueue.snapshot() : undefined });
   let server: ReturnType<typeof Bun.serve>;
   try {

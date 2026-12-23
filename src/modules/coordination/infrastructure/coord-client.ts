@@ -495,6 +495,26 @@ export async function readSlots(opts?: ClaimNextIdOptions): Promise<import("../d
   return rows.map(parseSlotState);
 }
 
+/** Reserve, start and confirm one agent. A refused or uncertain launch is an error that carries the service's explanation. */
+export async function launchAgent(request: Record<string, unknown>, opts?: ClaimNextIdOptions): Promise<unknown> {
+  const response = await checkedFetch(opts)((opts?.baseUrl ?? resolveDefaultCoordServiceUrl()) + "/launches", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(request), signal: AbortSignal.timeout(opts?.timeoutMs ?? 330_000) });
+  return response.json();
+}
+/** Look at an uncertain launch's pane and adopt the agent there. Never starts an agent. */
+export async function recoverLaunch(session: string, opts?: ClaimNextIdOptions): Promise<unknown> {
+  const response = await checkedFetch(opts)((opts?.baseUrl ?? resolveDefaultCoordServiceUrl()) + "/launches/recover", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session }), signal: AbortSignal.timeout(opts?.timeoutMs ?? 30_000) });
+  return response.json();
+}
+/** Free a launch's session and pane after confirming that no agent runs in the pane. */
+export async function releaseLaunch(session: string, opts?: ClaimNextIdOptions): Promise<unknown> {
+  const response = await checkedFetch(opts)((opts?.baseUrl ?? resolveDefaultCoordServiceUrl()) + "/launches/release", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session, confirmNoAgent: true }), signal: AbortSignal.timeout(opts?.timeoutMs ?? 30_000) });
+  return response.json();
+}
+export async function readLaunches(opts?: ClaimNextIdOptions): Promise<unknown> {
+  const response = await checkedFetch(opts)((opts?.baseUrl ?? resolveDefaultCoordServiceUrl()) + "/launches", { signal: AbortSignal.timeout(opts?.timeoutMs ?? 3000) });
+  return response.json();
+}
+
 /** Request current repair facts; the consumer retains designation and merge guards. */
 export async function checkRepairs(opts?: ClaimNextIdOptions): Promise<import("../domain/repairs").RepairState> {
   const response = await checkedFetch(opts)((opts?.baseUrl ?? resolveDefaultCoordServiceUrl()) + "/repairs/check", { method: "POST", signal: AbortSignal.timeout(opts?.timeoutMs ?? 300_000) });

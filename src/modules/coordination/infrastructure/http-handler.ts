@@ -5,6 +5,9 @@ import { handleRepairRoutes } from "./repair-routes";
 import type { SlotStore } from '../application/ports/slot-store';
 import type { SlotDispatcher } from '../application/slot-dispatch';
 import { handleSlotRoutes } from './slot-routes';
+import { handleLaunchRoutes } from './launch-routes';
+import type { Launcher } from '../application/launcher';
+import type { LaunchStore } from '../application/ports/launch-store';
 import type { ReviewStore } from '../application/ports/review-store';
 import type { ReviewDispatcher } from '../application/review-dispatch';
 import { handleReviewRoutes } from './review-routes';
@@ -21,6 +24,7 @@ export interface CoordServiceHandlerOptions {
  sessionStore?: SessionStore; messageStore?: MessageStore; subscriptions?: Subscriptions;
  repairStore?: RepairStore; repairDispatcher?: RepairDispatcher;
  slotStore?: SlotStore; slotDispatcher?: SlotDispatcher;
+ launchStore?: LaunchStore; launcher?: Launcher;
  reviewStore?: ReviewStore; reviewDispatcher?: ReviewDispatcher;
  streamMonitor?: StreamMonitor; mergeLockStore?: MergeLockStore; paneQueue?: PaneQueue;
  paneReader?: () => Record<string,string>;
@@ -177,6 +181,8 @@ export function createCoordServiceRequestHandler(opts: CoordServiceHandlerOption
     if (repairResponse) return repairResponse;
     const slotResponse = await handleSlotRoutes(req, url, opts.slotStore, opts.slotDispatcher);
     if (slotResponse) return slotResponse;
+    const launchResponse = await handleLaunchRoutes(req, url, opts.launchStore, opts.launcher);
+    if (launchResponse) return launchResponse;
     const streamResponse = await handleStreamRoutes(req, url, opts.streamMonitor);
     if (streamResponse) return streamResponse;
 

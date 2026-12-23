@@ -1,9 +1,9 @@
 /** @fileoverview Coordination CLI parsing and JSON output for local consumers. */
 import { checkRepairs, readRepairs, checkSlots, readSlots } from "./coord-client";
 import { parseReviewCommand, parseReviewRef } from "../domain/review-values";
-import { reviewCommand, readReviews, streamCommand, ackMessage, listSessions, postMessage, readMessages, registerSession, resolveDefaultCoordServiceUrl } from "./coord-client";
+import { launchAgent, recoverLaunch, releaseLaunch, readLaunches, reviewCommand, readReviews, streamCommand, ackMessage, listSessions, postMessage, readMessages, registerSession, resolveDefaultCoordServiceUrl } from "./coord-client";
 
-export const coordinationHelp = `mandem serve [--db PATH] [--port NUMBER] [--review-config PATH]
+export const coordinationHelp = `mandem serve [--db PATH] [--port NUMBER] [--review-config PATH] [--launch-config PATH]
 mandem health
 mandem review event --data JSON
 mandem reviews [--repository OWNER/REPO --number N]
@@ -18,6 +18,10 @@ mandem stream claim --stream STREAM --session SESSION
 mandem stream release --stream STREAM
 mandem repair check
 mandem repairs
+mandem launch --session SESSION --pane HERDR_PANE_ID --worktree PATH --brief-file PATH --role ROLE [--data JSON]
+mandem launch recover --session SESSION
+mandem launch release --session SESSION --confirm-no-agent yes
+mandem launches
 mandem slot check
 mandem slots
 Environment: MANDEM_COORD_URL, MANDEM_COORD_DB, COORD_SERVICE_PORT`;
@@ -50,6 +54,18 @@ export async function runCoordinationCommand(args: string[]): Promise<unknown> {
   if (group === "repairs" && args.length === 1) return readRepairs();
   if (group === "slot" && action === "check" && rest.length === 0) return checkSlots();
   if (group === "slots" && args.length === 1) return readSlots();
+  if (group === "launches" && args.length === 1) return readLaunches();
+  if (group === "launch" && action === "recover") return recoverLaunch(required(parseFlags(rest, ["session"]), "session"));
+  if (group === "launch" && action === "release") {
+    const flags = parseFlags(rest, ["session", "confirm-no-agent"]);
+    if (flags["confirm-no-agent"] !== "yes") throw new Error("Releasing needs --confirm-no-agent yes, after you have checked that no agent runs in the pane");
+    return releaseLaunch(required(flags, "session"));
+  }
+  if (group === "launch") {
+    const flags = parseFlags(args.slice(1), ["session", "pane", "worktree", "brief-file", "role", "data"]);
+    return launchAgent({ session: required(flags, "session"), pane: required(flags, "pane"), worktree: required(flags, "worktree"),
+      briefFile: required(flags, "brief-file"), role: required(flags, "role"), ...(flags.data !== undefined ? { data: data(flags) } : {}) });
+  }
   if (group === "review" && action === "event") {
     const flags = parseFlags(rest, ["data"]);
     return reviewCommand(parseReviewCommand(JSON.parse(required(flags, "data"))));

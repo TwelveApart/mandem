@@ -80,6 +80,12 @@ describe("Herdr in every workspace", () => {
     expect(fake.calls.filter((call) => call.includes("--workspace"))).toEqual([]);
   });
 
+  it("names an agent after the label of its pane even when another pane shares the label", async () => {
+    const fake = fakeHerdr([claude("w8:p1", { name: "provider-a", label: "mandem:eng" }), claude("w9:p1", { name: "provider-b", label: "mandem:eng" })]);
+    const { agents } = await createHerdrPaneIo({ run: fake.run, runAsync: fake.runAsync }).readServer();
+    expect(agents.map((agent) => agent.name)).toEqual(["eng", "eng"]);
+  });
+
   it("finds owned panes in every workspace and closes only those", async () => {
     const fake = world();
     const io = createHerdrPaneIo({ run: fake.run });
@@ -93,7 +99,7 @@ describe("Herdr in every workspace", () => {
 
   it("treats only a duplicated label as ambiguous: reading still works, and launching or killing that label fails", async () => {
     const fake = fakeHerdr([claude("w1:p1", { name: "eng" }), claude("w8:p1", { label: "mandem:dup" }), claude("w9:p1", { label: "mandem:dup" }), claude("w2:p1", { label: "mandem:fine" })]);
-    const io = createHerdrPaneIo({ parentPaneId: "w1:p1", run: fake.run, runAsync: fake.runAsync, onProblem: () => undefined });
+    const io = createHerdrPaneIo({ parentPaneId: "w1:p1", run: fake.run, runAsync: fake.runAsync, onProblems: () => undefined });
     const server = await io.readServer();
     expect(server.owned).toEqual({ dup: ["w8:p1", "w9:p1"], fine: ["w2:p1"] });
     expect(server.agents.map((agent) => agent.paneId)).toHaveLength(4);
@@ -105,16 +111,18 @@ describe("Herdr in every workspace", () => {
 
   it("skips and reports a blank owned label and records it cannot read, without failing the rest", async () => {
     const problems: string[] = [];
+    const listings: string[][] = [];
     const fake = fakeHerdr([claude("w1:p1", { name: "eng" }), claude("w5:p1", { label: "mandem: " })], [], {
       panes: [{ pane_id: 7 }, "junk"],
       agents: [{ pane_id: "w6:p1" }, { pane_id: "w6:p2", agent_status: "idle", name: "" }],
     });
-    const io = createHerdrPaneIo({ run: fake.run, runAsync: fake.runAsync, onProblem: (message) => problems.push(message) });
+    const io = createHerdrPaneIo({ run: fake.run, runAsync: fake.runAsync, onProblems: (messages) => { listings.push(messages); problems.push(...messages); } });
     const server = await io.readServer();
     expect(server.owned).toEqual({});
     expect(server.agents.map((agent) => agent.paneId)).toEqual(["w1:p1", "w5:p1"]);
     expect(problems.join("\n")).toMatch(/blank/u);
     expect(problems.length).toBe(5);
+    expect(listings).toHaveLength(1);
     expect(io.readMap()).toEqual({});
   });
 });

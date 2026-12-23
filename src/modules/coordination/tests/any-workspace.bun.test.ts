@@ -117,6 +117,26 @@ test("a label shared by two owned panes is ambiguous for its session, for wakes 
   expect(JSON.stringify(await stalls(f))).toContain("ambiguous");
 });
 
+test("two bad entries are logged once while they stay the same, however many listings read them", async () => {
+  const f = service([builder("w1:p1", "eng", "claude"), { ...builder("w5:p1", "a", "claude"), label: "mandem: " }, { ...builder("w6:p1", "b", "claude"), label: "mandem:  " }]);
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+  try {
+    for (let check = 0; check < 5; check++) await stalls(f);
+  } finally { console.error = original; }
+  expect(lines.filter((line) => line.includes("blank"))).toHaveLength(2);
+  expect(String((await f.health()).lastHerdrProblem)).toContain("blank");
+});
+
+test("a registered pane is judged by its pane: a shared label does not turn its stall check into an identity mismatch", async () => {
+  const f = service([{ ...builder("w8:p1", "provider-a", "claude"), label: "mandem:eng" }, { ...builder("w9:p1", "provider-b", "codex"), label: "mandem:eng" }]);
+  await f.post("/sessions/register", { session: "eng", role: "engineer", data: { herdrPaneId: "w8:p1", stream: "issue:1", ownerRole: "orchestrator" } });
+  const report = JSON.stringify(await stalls(f));
+  expect(report).not.toContain("identity-mismatch");
+  expect(report).not.toContain("mismatch");
+});
+
 test("a message to a name nobody registered never prompts a live agent that merely has that name", async () => {
   const f = service([builder("w4:p1", "personal", "claude")]);
   await f.send("personal");

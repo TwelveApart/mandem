@@ -119,15 +119,18 @@ The consumer supplies the agent kind, model arguments, brief file, worktree rule
 through a small port. Mandem has no default for them and starts nothing without it. The part 4
 service and the CLI both go through this one path.
 
-Open for review: the surface, a `mandem launch` command plus `POST /launches`, and whether `release`
-needs a second person. Settle both with the reviewer before the PR, not in the code.
+Settled in the code: the surface is `mandem launch` plus `POST /launches`, `/launches/recover`,
+`/launches/release` and `GET /launches`; `release` needs `--confirm-no-agent yes` from the caller and
+refuses while an agent runs in the pane. It does not need a second person; say so if the reviewer
+thinks it should. A confirmed launch can also be released, once its agent is gone, so a finished
+session name can be reused.
 
-- [ ] Failing tests first, against the fake Herdr: reserve refuses a second launch; a timeout after
+- [x] Failing tests first, against the fake Herdr: reserve refuses a second launch; a timeout after
   the agent started leaves `uncertain` and one agent; recovery adopts it by pane and restores the name;
   recovery of an empty pane needs `release`; a crash between `starting` and confirm; a failed
   prerequisite leaves no row; no registration before confirm.
-- [ ] Launch store (SQLite, with its contract tests), launch use case, port, Herdr adapter call.
-- [ ] CLI and HTTP surface, README, plan update.
+- [x] Launch store (SQLite, with its contract tests), launch use case, port, Herdr adapter call.
+- [x] CLI and HTTP surface (`mandem launch`, `POST /launches`, `--launch-config`), README, plan update.
 
 ## Part 4: background service
 
@@ -152,9 +155,9 @@ needs a second person. Settle both with the reviewer before the PR, not in the c
 
 ## Current result
 
-Part 1 is merged. Part 2 is in review as #73 (branch `feat/any-workspace-64`). Part 3 has its launch
-rules written and is on branch `feat/safe-launch-64`, cut from the part 2 branch; its pull request waits
-until #73 merges. No part 3 code exists yet.
+Parts 1 and 2 are merged (#65, #73). Part 3 is built on branch `feat/safe-launch-64` and goes to review
+as one pull request. It also fixes the three leftovers of #75: problems are logged when the set of
+problems changes, a registered pane is judged by its pane, and the README states which wakes fail.
 
-Next step: write the failing tests for part 3 listed above, against the fake in `tests/fakes/herdr.ts`
-(extend it with `agent start` and `agent rename`). Open no pull request until #73 has merged.
+Next step: run the full local quality reporter on the exact head, open the part 3 pull request, and
+update #64. Then part 4 (background service), starting with its own rules in this plan.
