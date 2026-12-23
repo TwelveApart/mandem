@@ -4,6 +4,8 @@ export { authoredSourcePolicyV1, documentationPolicyV1, evaluateAuthoredSources,
 export type { AnalysisResult, ArchitectureRule, RepositoryFile, RepositoryPolicy, RepositorySnapshot, RuleViolation } from "./types";
 export { ApprovalContractError, canonicalJson, parseApproval, selectApproval, serializeApproval } from "./approval-contract";
 export type { ApprovalAction, ApprovalCommit, ApprovalDecision, ApprovalRecord, ApprovalTarget, ApplyRulesetTarget, ExecutePlanTarget, MergePullRequestTarget, SetIssueGraphTarget, SyncIssueProjectionTarget } from "./approval-contract";
+export { IndependentReviewError, assertReviewInput, decideMerge, parseCommitStatuses, parsePullRequestFacts, reviewComment, reviewContext, reviewStatusFor } from "./independent-review";
+export type { CommitStatus, MergeDecision, PullRequestFacts, ReviewInput, ReviewStatusRequest, ReviewVerdict } from "./independent-review";
 export { evaluateIssueGraph, parseGraphMetadata, parsePlanDeclaration, serializeGraphMetadata } from "./issue-graph-policy";
 export type { IssueGraphFinding, IssueGraphResult, IssuePromotion, LocalIssueRecord, NativeGraphMetadata, NativeIssueState, PlanDeclaration, ProviderMapping } from "./issue-graph-types";
 export { graphDigest, graphDigestFromRecords, parseNativeIssueGraphManifest } from "./issue-graph-manifest";

@@ -1,6 +1,8 @@
 /** @fileoverview Defines Mandem's canonical, fail-closed operator approval record. */
 import { createHash } from "node:crypto";
 
+// `merge-pr` is kept so that operator approvals recorded before 2026-12-23 still parse. New merges rely on
+// the independent-review commit status (see independent-review.ts) and no command accepts a new `merge-pr` approval.
 export type ApprovalAction = "execute-plan" | "apply-ruleset" | "merge-pr" | "set-issue-graph" | "sync-issue-projection";
 export type ApprovalDecision = "approved" | "denied";
 
@@ -31,9 +33,14 @@ export interface ApprovalRecord {
   readonly issueId: string;
   readonly target: ApprovalTarget;
   readonly actor: "operator";
-  readonly response: "APPROVED" | "DENIED";
+  /**
+   * The operator's standalone `APPROVED` or `DENIED`. An `execute-plan` record may instead hold the
+   * operator's own words (at most 500 characters) and use `decision` for what those words mean.
+   */
+  readonly response: string;
   readonly evidence: {
-    readonly channel: "mandem-conversation";
+    /** An `execute-plan` approval may come from the native issue; every other action needs the conversation. */
+    readonly channel: "mandem-conversation" | "native-issue";
     readonly conversation_id: string | null;
     readonly message_id: string | null;
     readonly recorded_at: string;
@@ -96,8 +103,19 @@ function targetLines(action: ApprovalAction, target: ApprovalTarget): readonly s
 
 function validate(record: ApprovalRecord): void {
   if (!uuidPattern.test(record.issueId)) throw new ApprovalContractError("issue_id must be a UUID");
-  if ((record.decision === "approved") !== (record.response === "APPROVED")) {
-    throw new ApprovalContractError("decision and response disagree");
+  const standalone = record.response === "APPROVED" || record.response === "DENIED";
+  if (record.action === "execute-plan" && !standalone) {
+    if (record.response.trim() === "" || record.response.length > 500 || [...record.response].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)) {
+      throw new ApprovalContractError("response must be one line of the operator's words, at most 500 characters");
+    }
+  } else {
+    if (!standalone) throw new ApprovalContractError("response must be APPROVED or DENIED");
+    if ((record.decision === "approved") !== (record.response === "APPROVED")) {
+      throw new ApprovalContractError("decision and response disagree");
+    }
+  }
+  if (record.evidence.channel !== "mandem-conversation" && !(record.action === "execute-plan" && record.evidence.channel === "native-issue")) {
+    throw new ApprovalContractError("evidence channel is invalid for this action");
   }
   if (!timestampPattern.test(record.evidence.recorded_at) || Number.isNaN(Date.parse(record.evidence.recorded_at))) {
     throw new ApprovalContractError("recorded_at must be an RFC 3339 UTC timestamp");
@@ -144,7 +162,7 @@ export function serializeApproval(record: ApprovalRecord): string {
     'actor: "operator"',
     `response: ${quote(record.response)}`,
     "evidence:",
-    '  channel: "mandem-conversation"',
+    `  channel: ${quote(record.evidence.channel)}`,
     `  conversation_id: ${nullable(record.evidence.conversation_id)}`,
     `  message_id: ${nullable(record.evidence.message_id)}`,
     `  recorded_at: ${quote(record.evidence.recorded_at)}`,
@@ -211,18 +229,18 @@ export function parseApproval(source: string): ApprovalRecord {
   }
   if (lines[cursor++] !== 'actor: "operator"') throw new ApprovalContractError("actor must be operator");
   const response = stringValue(lines[cursor++] ?? "", "response: ");
-  if (lines[cursor++] !== "evidence:" || lines[cursor++] !== '  channel: "mandem-conversation"') {
-    throw new ApprovalContractError("evidence channel is invalid");
-  }
+  if (lines[cursor++] !== "evidence:") throw new ApprovalContractError("evidence is missing");
+  const channel = stringValue(lines[cursor++] ?? "", "  channel: ");
+  if (channel !== "mandem-conversation" && channel !== "native-issue") throw new ApprovalContractError("evidence channel is invalid");
   const record: ApprovalRecord = {
     decision,
     action: action as ApprovalAction,
     issueId,
     target,
     actor: "operator",
-    response: response as "APPROVED" | "DENIED",
+    response,
     evidence: {
-      channel: "mandem-conversation",
+      channel,
       conversation_id: nullableValue(lines[cursor++] ?? "", "  conversation_id: "),
       message_id: nullableValue(lines[cursor++] ?? "", "  message_id: "),
       recorded_at: stringValue(lines[cursor++] ?? "", "  recorded_at: "),
@@ -263,5 +281,5 @@ export async function selectApproval(
   if (maximal.length !== 1) throw new ApprovalContractError("matching approvals have incomparable maximal commits");
   const selected = maximal[0];
   if (!selected) throw new ApprovalContractError("approval selection failed");
-  return { ...selected, authorized: selected.record.decision === "approved" && selected.record.response === "APPROVED" };
+  return { ...selected, authorized: selected.record.decision === "approved" };
 }

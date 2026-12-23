@@ -24,8 +24,11 @@ repository administration permission and an exact `apply-ruleset` approval recor
 issue. The command validates the plan, ruleset, implementation commit, clean tracked worktree, and
 local/remote issue-ref match before its first GitHub write.
 
-Every pull-request merge needs a separate approval for its repository, number, and current head
-commit. Record that response in the native issue, push the issue ref, and run
-`bun run pr:merge:approved -- --issue <uuid> --repository BrandonJF/mandem --pull-request <number>
---head <full-sha>`. The command reads the current head and asks GitHub to merge only if the head
-still matches atomically.
+A pull request merges after a fresh session that did not write it reviews its exact head and finds
+nothing that must be fixed. Record that verdict with `bun run review:record`, which posts the review
+text as a pull request comment and an `independent-review` commit status on the head. Then run `bun
+run pr:merge:reviewed -- --repository <owner/name> --pull-request <number> --head <full-sha>`. The
+command refuses unless the pull request is open, targets `main` and is at that head, and the newest
+`independent-review` status on the head is `success`. It then asks GitHub to merge only if the head
+still matches. GitHub also requires `repository-quality` to pass. The operator does not approve
+individual merges. `.agents/OPERATING.md` has the full rule.

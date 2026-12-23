@@ -87,6 +87,16 @@ describe("check approval", () => {
     });
   });
 
+  it("no longer accepts an operator approval for a pull-request merge", async () => {
+    await expect(requestFromArguments([
+      "--issue", issueId,
+      "--action", "merge-pr",
+      "--repository", "BrandonJF/mandem",
+      "--pull-request", "44",
+      "--head", head,
+    ])).rejects.toThrow(/unsupported approval action/);
+  });
+
   it("accepts an exact approved target at a clean implementation head", async () => {
     await expect(assertApproval(record, client(), { requireCleanHead: true })).resolves.toEqual({
       approvalCommit,
