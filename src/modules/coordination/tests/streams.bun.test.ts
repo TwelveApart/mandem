@@ -95,8 +95,9 @@ test("concurrent polls through two SQLite connections create one owner message a
   await new Promise(resolve => setTimeout(resolve, 30)); expect(f.wakes).toHaveLength(1);
 });
 
-test("a routed need without a wake binding remains durable and reports one wake failure", async () => {
+test("a routed need without a live wake route remains durable and reports one wake failure", async () => {
   const f = fixture(); await f.register("engineer");
+  delete f.states.comm; // No live agent has the communicator's name, and it registered no pane.
   await f.post("/sessions/register", { session: "comm", role: "communicator" });
   await f.stop(); await f.check();
   await new Promise(resolve => setTimeout(resolve, 40));
