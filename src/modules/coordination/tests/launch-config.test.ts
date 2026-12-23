@@ -18,7 +18,7 @@ function fixture(profiles: Record<string, unknown>) {
   const path = join(root, "launch.json");
   const write = (next: Record<string, unknown>) => writeFileSync(path, JSON.stringify({ version: 1, profiles: next }));
   write(profiles);
-  const request = { session: "builder-a", task: "issue:1", profile: "codex-builder", pane: "w4:p1", worktree, briefFile, role: "engineer" };
+  const request = { session: "builder-a", stream: "issue:1", profile: "codex-builder", pane: "w4:p1", worktree, briefFile, role: "engineer" };
   return { root, path, worktree, briefFile, request, write };
 }
 
@@ -80,8 +80,10 @@ describe("launch profiles", () => {
     const f = fixture({});
     f.write({ "codex-builder": { ...codex, trustCheck: ["./check", "{worktree}"] } });
     expect(() => loadLaunchPolicy(f.path)).toThrow(/absolute/u);
-    f.write({ "codex-builder": { ...codex, trustCheck: ["{worktree}/check"] } });
-    expect(await loadLaunchPolicy(f.path).prepare(f.request).then(() => "ran", (error: Error) => error.message)).toMatch(/trust check failed/u);
+    for (const program of ["{worktree}/check", "{briefFile}", "/{worktree}/check", "/opt/{session}/check"]) {
+      f.write({ "codex-builder": { ...codex, trustCheck: [program] } });
+      expect(() => loadLaunchPolicy(f.path)).toThrow(/absolute path.*no \{token\}/u);
+    }
   });
 
   it("rejects a configuration it cannot read, with the reason", () => {

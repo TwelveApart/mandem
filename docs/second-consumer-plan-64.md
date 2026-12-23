@@ -92,28 +92,39 @@ maximum 300. It supports Claude and Codex and many other kinds.
 
 ### The launch rules: reserve, start, confirm, uncertain, recover
 
-A launch is one row in the SQLite database, in one of these states: `reserved`, `starting`, `confirmed`,
-`uncertain`, `released`. The first review of #76 found that four of the five problems had one cause each,
-and the rules below were rewritten around those causes. They replace the first version.
+A launch is one row in the SQLite database, in one of these states: `starting`, `confirmed`, `uncertain`,
+`released`. The row is written as `starting` in the same step that reserves the session, stream, pane and
+worktree; a separate `reserved` state was dropped because a crash in either state settles the same way. The
+first review of #76 found that four of the five problems had one cause each, and the rules below were
+rewritten around those causes. The second review found one more cause, in rule 1, and its fix is written
+into rules 1 to 3, 5 and 6. They replace the first version.
 
-1. **A launch belongs to a task, not to a session name.** The request names the task (for a consumer
-   that works in streams, the stream), the session, the profile, the pane, the worktree and the brief.
-   The database allows one open launch per task and one per session, and one per pane. An agent that
-   retries under a new name for the same task is refused. Rows change by row ID only, so an old launch
-   can never change the row of the launch that replaced it. The row records the task, profile, worktree
-   and brief.
+1. **A launch belongs to a stream, and the stream is the task.** The second review showed that a free task
+   label and a registered stream are two things that drift apart: a builder registered on a stream by hand
+   or before this feature, or a task spelled differently, let a second agent work on the same stream. So
+   the request has one field, `stream`, together with the session, the profile, the pane, the worktree and
+   the brief. Mandem registers the session on that stream, and registration data that carries a `stream`
+   of its own is refused. The stream is trimmed and then checked by the stream rules registration already
+   has. The database allows one open launch per stream, per session, per pane and per worktree. Rows change
+   by row ID only. The row records the stream, profile, worktree and brief. A consumer that launches an
+   agent which has no stream cannot use `mandem launch`; it is for builders on a stream.
 2. **Every check that can refuse runs before the reservation.** In this order: the session name against
    Herdr's rule (`[a-z][a-z0-9_-]{0,31}`), the registration data (the same check `session register`
    makes), the profile, the worktree and brief, the consumer's trust check, that the pane's folder is the
    worktree the request names, that the pane carries no `mandem:` label of another session, that no open
-   launch holds the task, session or pane, that no live agent has the name or sits in the pane, and the
-   session registry: a session already registered to a pane with a live agent is refused, whatever name
-   Herdr gives that agent. A refusal leaves no row and no registration.
+   launch holds the stream, session, pane or worktree, that no live agent has the name or sits in the
+   pane, and the session registry: when any registered session, the requested one or any other bound to the
+   same stream, has a live agent, found by its registered pane or by its name when it has no pane, the
+   launch is refused, however that session was started. A launch is also refused while Herdr's listing
+   holds a record that cannot be read, because that record could be the agent that decides the answer.
+   Wakes still skip such a record. A refusal leaves no row and no registration.
 3. **A start has a deadline, stored on the row.** The deadline is the reservation time, the profile's
    timeout and a margin (30 seconds unless the profile says otherwise). The `herdr` command can outlive
    the service that ran it, and a start that timed out can still produce an agent, so an empty pane proves
-   nothing before the deadline. Until it passes, `release` is refused, and `recover` says when the launch
-   can be released. The cost is that after a failed start an operator waits up to the timeout plus the
+   nothing before the deadline. If the clock was wrong at the reservation, so that
+   the row's reservation time lies in the future, the first `recover` or `release` that sees it restarts the
+   deadline from now and stores that, so a wrong clock can never lock a launch for years. Until the deadline
+   passes, `release` is refused, and `recover` says when the launch can be released. The cost is that after a failed start an operator waits up to the timeout plus the
    margin before releasing.
 4. **Only the process that owns the database settles or changes launches.** A service that has a launch
    configuration takes an exclusive lock on `DATABASE.owner` before it opens the database, settles
@@ -122,24 +133,30 @@ and the rules below were rewritten around those causes. They replace the first v
    service on the same database, on any port, exits before it changes anything. A service without a launch
    configuration never touches launches and needs no lock, so the existing case of two services reading one
    database (the stream routing test relies on it) keeps working. This narrows the design file's wording,
-   which would have ended that case; it still gives the guarantee the finding needs.
+   which would have ended that case; it still gives the guarantee the finding needs. The lock is taken on
+   the database's real path (a symlink is resolved first). A collision is retried for about a second, so two services that claim at the
+   same instant yield one winner and not two losers. The owner file must never be deleted while a service
+   runs.
 5. **Confirmed means that the agent Mandem started is there and ready.** The agent in the pane must be of
    the kind the row records and must not be blocked or in an unreadable state. A different kind, a blocked
    agent (it is waiting at a question in that pane for a person to answer) or an unknown state keeps the
    launch `uncertain`, and the message says what a person must do in which pane. Mandem never answers the
    question. `release` is refused while a live agent has the session's name in any pane, as well as while
    one is in the launch's pane. `recover` on a confirmed launch whose agent has gone says that the pane is
-   empty and points to `release`.
+   empty and points to `release`. Every message about a finished or foreign agent (an agent that is `done`
+   and still in its pane, an agent of another kind or name, a launch that is confirmed) says the same
+   way out: end the agent in that pane, then release the launch. No message sends a person round a circle
+   of `recover` and `release`. Releasing a launch clears the registered pane of its session, when that pane
+   is the launch's pane, so a reused pane never leaves the old session pointing at another agent.
 6. **Named profiles.** The configuration file holds profiles, each with a kind, arguments, an optional
    trust check, a timeout and a margin. The request picks a profile by name and never supplies a
    command, so one service can start Claude and Codex builders and keeps one set of reservations. Only the
    four tokens `{session}`, `{pane}`, `{worktree}` and `{briefFile}` are replaced; any other brace is
-   literal, so inline JSON settings work. A trust check runs as an absolute program path, is killed with
-   SIGKILL at its time limit, and a timeout is a refusal.
+   literal, so inline JSON settings work. A trust check runs as an absolute program path that carries no token at all, so it can never
+   come from the worktree it checks. It is killed with SIGKILL at its time limit, and a timeout is a refusal.
 
-The steps are unchanged: reserve (rule 2, then the write), start once, confirm (rule 5, which names the
-agent, registers the session and marks the row), uncertain on any doubt (a restart settles `reserved` and
-`starting` rows to `uncertain`, once the process owns the database), and recover, which reads the pane and
+The steps are unchanged: reserve (rule 2, then the write as `starting`), start once, confirm (rule 5, which names the
+agent, registers the session and marks the row), uncertain on any doubt (a restart settles `starting` rows to `uncertain`, once the process owns the database), and recover, which reads the pane and
 never starts an agent. Recovery adopts an agent in the pane that has no name or the session's name, is of
 the recorded kind and is ready.
 
@@ -164,6 +181,9 @@ can also be released, once its agent is gone, so a finished session name can be 
   prerequisite leaves no row; no registration before confirm.
 - [x] Launch store (SQLite, with its contract tests), launch use case, port, Herdr adapter call.
 - [x] CLI and HTTP surface (`mandem launch`, `POST /launches`, `--launch-config`), README, plan update.
+- [ ] Round 2 of #76 (one must-fix and seven smaller findings): the stream is the task and the registry
+  decides (rules 1 and 2), then messages, the cleared pane on release, the clock, unreadable records, the
+  lock's edges, the trust program, and the leftovers. Failing tests first, then the code, README and plan.
 - [x] Review of #76, rules 1 to 6 above: failing tests first (including `kill -9` during a start and a
   second service on one database, as real processes), then the code, README and plan update.
 

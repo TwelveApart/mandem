@@ -15,7 +15,7 @@ function text(input: Record<string, unknown>, name: string): string {
 function parseRequest(input: Record<string, unknown>): LaunchRequest {
   const data = input.data;
   if (data !== undefined && (data === null || typeof data !== "object" || Array.isArray(data))) throw new Error("data must be a JSON object");
-  return { session: text(input, "session"), task: text(input, "task"), profile: text(input, "profile"), pane: text(input, "pane"), worktree: text(input, "worktree"), briefFile: text(input, "briefFile"), role: text(input, "role"),
+  return { session: text(input, "session"), stream: text(input, "stream"), profile: text(input, "profile"), pane: text(input, "pane"), worktree: text(input, "worktree"), briefFile: text(input, "briefFile"), role: text(input, "role"),
     ...(data ? { data: data as Record<string, unknown> } : {}) };
 }
 

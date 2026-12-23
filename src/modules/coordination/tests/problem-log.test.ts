@@ -36,13 +36,4 @@ describe("problem log", () => {
     log.report({ panes: [], agents: ["bad agent"] });
     expect(lines).toEqual(["bad agent"]);
   });
-
-  it("reports the current problems, newest listing first, for health", () => {
-    const { log } = setup();
-    expect(log.current()).toEqual([]);
-    log.report({ panes: ["p"], agents: ["a"] });
-    expect(log.current()).toEqual(["p", "a"]);
-    log.report({ panes: [], agents: [] });
-    expect(log.current()).toEqual([]);
-  });
 });

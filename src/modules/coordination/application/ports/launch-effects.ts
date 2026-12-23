@@ -1,5 +1,5 @@
 /** @fileoverview What a launch needs from Herdr, the consumer's configuration and the session registry. */
-import type { LaunchRequest, LaunchSpec, PaneFacts } from "../../domain/launches";
+import type { LaunchRequest, LaunchSpec, PaneFacts, Registration } from "../../domain/launches";
 import type { LiveServer } from "../../domain/live-agents";
 
 export interface LaunchHerdr {
@@ -19,7 +19,9 @@ export interface LaunchPolicy {
 export interface LaunchRegistry {
   /** Throws when the registration this launch would make cannot be accepted. Called before anything is reserved. */
   validate(session: string, role: string, data: Record<string, unknown> | undefined): void;
-  /** The pane the session is registered to, if any. */
-  registeredPane(session: string): Promise<string | undefined>;
+  /** Every registered session that is the one named or is on the stream, however it was started. */
+  registrations(session: string, stream: string): Promise<Registration[]>;
+  /** Forgets the session's registered pane when it is `pane`, so a reused pane never points the session at another agent. */
+  clearPane(session: string, pane: string): Promise<void>;
   register(input: { readonly session: string; readonly role: string; readonly pane: string; readonly data?: Record<string, unknown> }): Promise<void>;
 }

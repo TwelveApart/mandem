@@ -78,7 +78,10 @@ supplies the rules in a configuration file, `mandem serve --launch-config PATH`.
 defaults for them, and without the file `POST /launches` answers 503. A service with a launch
 configuration owns its database: it takes an exclusive lock on `DATABASE.owner` before it opens the
 database, settles anything or binds a port, so a second launching service on the same database, on any
-port, exits before it changes anything. The operating system frees the lock if the process dies.
+port, exits before it changes anything, after a retry of about a second, so two services that claim at
+the same instant yield one winner. The operating system frees the lock if the process dies. The lock is
+taken on the database's real path, so a symlink to the database is the same database. Never delete the
+`DATABASE.owner` file while a service runs: a second service could then claim the database.
 
 The file holds named profiles. A request picks one by name and never carries a command, so one
 service can start Claude and Codex builders and keeps one set of reservations.
@@ -98,7 +101,7 @@ agent to be ready, and `startMarginMs` is extra time after it during which a sta
 agent. The worktree and the brief file must be absolute, the worktree a directory and the brief a
 non-empty file.
 
-    mandem launch --session builder-a --task issue:64 --profile codex-builder --pane w4:p1 \
+    mandem launch --session builder-a --stream issue:64 --profile codex-builder --pane w4:p1 \
       --worktree /abs/work --brief-file /abs/work/brief.md --role engineer [--data JSON]
     mandem launch recover --session builder-a
     mandem launch release --session builder-a --confirm-no-agent yes
@@ -112,26 +115,32 @@ so the consumer can fix the cause and ask again, or remove what it made. While a
 only an instructions file will wait for input, so the consumer puts the first prompt in the profile's
 `args` or sends it with `herdr agent prompt` once the launch is `confirmed`.
 
-A launch is one SQLite row in one of five states. A launch belongs to a task: the request names the
-task (for a consumer that works in streams, the stream), and the database allows one open launch per
-task, per session and per pane. Each step has one rule:
+A launch is one SQLite row in one of four states. A launch belongs to a stream, and the stream is its
+task: the request names the stream, Mandem registers the session on it, and registration data that carries
+a stream of its own is refused. The stream is trimmed and checked by the stream rules that registration
+has. The database allows one open launch per stream, per session, per pane and per worktree.
+`mandem launch` is for agents that work on a stream; an agent with no stream is not launched through it.
+Each step has one rule:
 
 1. **Refuse first.** Everything that can refuse runs before any row exists, and a refusal leaves no
    row and no registration: the session name (a Herdr agent name: a lowercase letter, then up to 31
    lowercase letters, digits, `_` or `-`), the registration data (the same check as `session
    register`), the profile, the worktree and brief, the trust check, the pane's folder, a pane label
    of another session (`mandem:other` would give its agent that name), an open launch that holds the
-   task, session or pane, a live agent that has the name or sits in the pane, and a session already
-   registered to a pane that has a live agent, whatever name Herdr gave that agent.
-2. **Reserve, start.** The row is written as `reserved` with a deadline: now, plus the profile's
-   timeout, plus the margin. Then it becomes `starting` and `herdr agent start` runs once.
+   stream, session, pane or worktree, a live agent that has the name or sits in the pane, and the
+   registry: when any registered session, the requested one or any other on the same stream, has a live
+   agent (found by its registered pane, or by its name when it has none), the launch is refused, however
+   that session was started. A launch is also refused while Herdr's listing holds a record that cannot be
+   read, because that record could be the agent that decides the answer; fix the record and ask again.
+2. **Reserve, start.** The row is written as `starting` with a deadline: now, plus the profile's
+   timeout, plus the margin. Then `herdr agent start` runs once.
 3. **Confirm.** Only when Herdr reports success and the agent in the pane is the one that was started:
    of the recorded kind, named like the session or unnamed, and not blocked. Mandem then names it,
-   registers the session with `herdrPaneId` and the `--data` you gave (a stream starts a new
-   assignment), and marks the row `confirmed`. Registration happens only here.
+   registers the session with `herdrPaneId`, the stream and the `--data` you gave (a stream starts a
+   new assignment), and marks the row `confirmed`. Registration happens only here.
 4. **Uncertain.** A timeout, an error, an unreadable answer, a registration failure, a blocked or
    different agent, or a restart in the middle moves the row to `uncertain` (HTTP 409 with the row).
-   Nothing retries it. Every later launch for that session, task or pane is refused with the row's
+   Nothing retries it. Every later launch for that session, stream, pane or worktree is refused with the row's
    state, so a blind retry cannot start a second agent.
 5. **Recover or release.** `recover` reads the pane, not the name, because a timed-out start can lose
    the name. An agent in the pane with no name or the session's name, of the recorded kind and ready,
@@ -139,11 +148,15 @@ task, per session and per pane. Each step has one rule:
    waiting at a question that a person must answer in its pane; Mandem never answers it. A different
    kind or name, or an empty pane, leaves the row `uncertain` and says why. An empty pane proves
    nothing before the row's deadline, because the `herdr` command can outlive the service: until it
-   passes, `release` is refused and `recover` says when it can be released. `release` then frees the
-   session, task and pane after you have checked that no agent runs there. It refuses while an agent
+   passes, `release` is refused and `recover` says when it can be released. If the clock was wrong at the
+   reservation, the first `recover` or `release` that sees a reservation time in the future restarts the
+   deadline from now and stores it. `release` then frees the session, stream, pane and worktree after you have checked that no agent runs there. It refuses while an agent
    runs in the pane or a live agent has the session's name in any pane, and it needs
    `--confirm-no-agent yes`. A confirmed launch can be released the same way once its agent is gone;
-   `recover` on one whose pane is empty says so.
+   `recover` on one whose pane is empty says so. A finished agent stays in its pane (as `done`), so the
+   way out of every message is the same: end the agent in that pane (quit it or close the pane), then
+   release the launch. Releasing clears the session's registered pane when that is the launch's pane, so a
+   pane that Herdr reuses never points the old session at another agent.
 
 ## Operation and verification
 

@@ -18,9 +18,5 @@ export function createProblemLog(write: (line: string) => void) {
       panes = absorb(panes, report.panes);
       if (report.agents) agents = absorb(agents, report.agents);
     },
-    /** The problems the latest listings still see. */
-    current(): string[] {
-      return [...panes, ...agents];
-    },
   };
 }

@@ -1,6 +1,6 @@
 /** @fileoverview One process owns a database for launching; the operating system frees the claim when that process dies. */
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { claimDatabase } from "../infrastructure/database-owner";
@@ -30,3 +30,33 @@ test("a process that dies without releasing, even by kill -9, frees its claim", 
     claimDatabase(db).release();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("a symlink to the database is the same database", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mandem-owner-"));
+  try {
+    const db = join(dir, "coordination.sqlite");
+    const link = join(dir, "link.sqlite");
+    writeFileSync(db, ""); // a real service has a database file by its second start
+    const first = claimDatabase(db);
+    symlinkSync(db, link);
+    expect(() => claimDatabase(link)).toThrow(/already owned/u);
+    first.release();
+    unlinkSync(link);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("two services that claim at the same instant yield exactly one winner", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mandem-owner-"));
+  try {
+    for (let trial = 0; trial < 6; trial++) {
+      const db = join(dir, `trial-${trial}.sqlite`);
+      const at = Date.now() + 1500;
+      const script = `import { claimDatabase } from ${JSON.stringify(join(import.meta.dir, "../infrastructure/database-owner.ts"))};
+        while (Date.now() < ${at}) { /* start together */ }
+        try { claimDatabase(${JSON.stringify(db)}); console.log("won"); await Bun.sleep(2500); } catch { console.log("lost"); }`;
+      const children = [0, 1].map(() => Bun.spawn(["bun", "-e", script], { stdout: "pipe", stderr: "pipe" }));
+      const outcomes = await Promise.all(children.map(async (child) => { const text = await new Response(child.stdout).text(); await child.exited; return text.trim(); }));
+      expect({ trial, outcomes: outcomes.sort() }).toEqual({ trial, outcomes: ["lost", "won"] });
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}, 60_000);
