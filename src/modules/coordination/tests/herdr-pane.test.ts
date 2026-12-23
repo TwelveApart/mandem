@@ -71,11 +71,11 @@ describe("Herdr in every workspace", () => {
     const fake = world();
     const io = createHerdrPaneIo({ run: fake.run, runAsync: fake.runAsync });
     expect((await io.readServer()).agents).toEqual([
-      { paneId: "w3J:p1", name: "builder-a", state: { kind: "working" } },
-      { paneId: "w3K:p2", name: "builder-b", state: { kind: "working" } },
-      { paneId: "w3M:p2", name: "builder-c", state: { kind: "blocked" } },
-      { paneId: "w3N:p1", state: { kind: "done" } },
-      { paneId: "w3P:p1", name: "weird", state: { kind: "unknown", raw: "unknown" } },
+      { paneId: "w3J:p1", kind: "claude", name: "builder-a", state: { kind: "working" } },
+      { paneId: "w3K:p2", kind: "codex", name: "builder-b", state: { kind: "working" } },
+      { paneId: "w3M:p2", kind: "claude", name: "builder-c", state: { kind: "blocked" } },
+      { paneId: "w3N:p1", kind: "claude", state: { kind: "done" } },
+      { paneId: "w3P:p1", kind: "codex", name: "weird", state: { kind: "unknown", raw: "unknown" } },
     ]);
     expect(fake.calls.filter((call) => call.includes("--workspace"))).toEqual([]);
   });
@@ -116,7 +116,7 @@ describe("Herdr in every workspace", () => {
       panes: [{ pane_id: 7 }, "junk"],
       agents: [{ pane_id: "w6:p1" }, { pane_id: "w6:p2", agent_status: "idle", name: "" }],
     });
-    const io = createHerdrPaneIo({ run: fake.run, runAsync: fake.runAsync, onProblems: (messages) => { listings.push(messages); problems.push(...messages); } });
+    const io = createHerdrPaneIo({ run: fake.run, runAsync: fake.runAsync, onProblems: (report) => { listings.push([...report.panes, ...(report.agents ?? [])]); problems.push(...report.panes, ...(report.agents ?? [])); } });
     const server = await io.readServer();
     expect(server.owned).toEqual({});
     expect(server.agents.map((agent) => agent.paneId)).toEqual(["w1:p1", "w5:p1"]);
