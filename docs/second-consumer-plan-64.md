@@ -181,7 +181,7 @@ can also be released, once its agent is gone, so a finished session name can be 
   prerequisite leaves no row; no registration before confirm.
 - [x] Launch store (SQLite, with its contract tests), launch use case, port, Herdr adapter call.
 - [x] CLI and HTTP surface (`mandem launch`, `POST /launches`, `--launch-config`), README, plan update.
-- [ ] Round 2 of #76 (one must-fix and seven smaller findings): the stream is the task and the registry
+- [x] Round 2 of #76 (one must-fix and seven smaller findings): the stream is the task and the registry
   decides (rules 1 and 2), then messages, the cleared pane on release, the clock, unreadable records, the
   lock's edges, the trust program, and the leftovers. Failing tests first, then the code, README and plan.
 - [x] Review of #76, rules 1 to 6 above: failing tests first (including `kill -9` during a start and a
@@ -403,10 +403,11 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
 
 ## Current result
 
-Parts 1 and 2 are merged (#65, #73). Part 3 is in review as #76 (branch `feat/safe-launch-64`), round 2 fixed
-at 00193af. Part 4 has its rules written above, including how it keeps the part 3 lock, profiles, stream
-rule and start deadlines true across a restart. It is on branch `feat/background-service-64`, which has been
-brought up to date with the part 3 branch; its pull request waits until #76 merges. No part 4 code exists yet.
+Parts 1 and 2 are merged (#65, #73). Part 3 is merged as #76 (60ae2c1). Part 4 has its rules written above,
+including how it keeps the part 3 lock, profiles, stream rule and start deadlines true across a restart. It is
+on branch `feat/background-service-64`, built in two pull requests: 4a, the service without a pane (rules 1
+to 6 and the parts of rule 8 that live in the service), then 4b, install, update, rollback and remove.
+The last launch edges of #77 are fixed first, in 4a. Pull request 4a is in progress.
 
 Next step: build the fake Herdr's down and up modes and write the failing tests for rules 1 to 4. Open no
 pull request until #76 has merged.

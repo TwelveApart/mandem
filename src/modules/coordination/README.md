@@ -126,6 +126,8 @@ task: the request names the stream, Mandem registers the session on it, and regi
 a stream of its own is refused. The stream is trimmed and checked by the stream rules that registration
 has. The database allows one open launch per stream, per session, per pane and per worktree.
 `mandem launch` is for agents that work on a stream; an agent with no stream is not launched through it.
+A stream has one spelling per consumer: `issue:64` and the issue's full URL count as two streams, and Mandem
+cannot tell that they name one task, so the consumer must always use the same one.
 Each step has one rule:
 
 1. **Refuse first.** Everything that can refuse runs before any row exists, and a refusal leaves no

@@ -73,7 +73,8 @@ export function createLauncher(options: { store: LaunchStore; herdr: LaunchHerdr
       if (held) throw new LaunchRefused(blockedBy(held, { session: request.session, stream, pane: request.pane }));
       const spec = await policy.prepare({ ...request, stream });
       const [server, pane, registrations] = await Promise.all([herdr.readServer(), herdr.readPane(request.pane), registry.registrations(request.session, stream)]);
-      const refusal = refusalBeforeReserve(request, spec, server, pane, registrations);
+      const open = (await store.list()).filter((launch) => launch.state !== "released");
+      const refusal = refusalBeforeReserve(request, spec, server, pane, registrations, open);
       if (refusal) throw new LaunchRefused(refusal);
       const reservedAt = now();
       const reserved = await store.reserve({
@@ -125,11 +126,12 @@ export function createLauncher(options: { store: LaunchStore; herdr: LaunchHerdr
         if (!input.confirmNoAgent) throw new LaunchRefused("Releasing a launch needs the confirmation that no agent runs in its pane");
         const found = await store.get(session);
         if (!found || found.state === "released") throw new LaunchRefused(`There is no open launch for ${session}`);
+        if (found.state === "starting") throw new LaunchRefused(`The launch for ${session} is starting; wait for it to finish, or for a restart to settle it`);
         const row = await withSaneClock(found);
         const problem = releaseProblem(row, await herdr.readServer(), now());
         if (problem) throw new LaunchRefused(problem);
         await registry.clearPane(session, row.pane);
-        const released = await store.move(row.id, ["uncertain", "confirmed"], "released", "released after the pane was found empty");
+        const released = await store.move(row.id, [row.state], "released", "released after the pane was found empty");
         if (!released) throw new LaunchRefused(`The launch for ${session} is ${row.state} and cannot be released`);
         return released;
       });

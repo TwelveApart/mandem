@@ -51,7 +51,7 @@ export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
   const defaultLog = createProblemLog(line => console.error(`mandem: ${line}`));
   const report = options.onProblems ?? defaultLog.report;
   /** Panes by owned label. A pane or label that cannot be read is skipped and reported, never fatal. */
-  function ownedPanes(value: unknown, problems: string[]): Record<string, string[]> {
+  function ownedPanes(value: unknown, problems: string[], blank: string[] = problems): Record<string, string[]> {
     const response = result(value);
     if (!Array.isArray(response.panes)) throw new Error("Invalid Herdr pane list");
     const owned: Record<string, string[]> = Object.create(null);
@@ -59,7 +59,7 @@ export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
       if (!record(pane) || typeof pane.pane_id !== "string") { problems.push("Skipped a Herdr pane record that cannot be read"); continue; }
       if (typeof pane.label !== "string" || !pane.label.startsWith(prefix)) continue;
       const label = pane.label.slice(prefix.length);
-      if (label.trim() === "") { problems.push(`Skipped Herdr pane ${pane.pane_id}: its mandem: label is blank`); continue; }
+      if (label.trim() === "") { blank.push(`Skipped Herdr pane ${pane.pane_id}: its mandem: label is blank`); continue; }
       (owned[label] ??= []).push(pane.pane_id);
     }
     return owned;
@@ -89,7 +89,8 @@ export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
       if (!Array.isArray(response.agents)) throw new Error("Invalid Herdr agent list");
       const paneProblems: string[] = [];
       const agentProblems: string[] = [];
-      const owned = ownedPanes(paneList, paneProblems);
+      const blankLabels: string[] = [];
+      const owned = ownedPanes(paneList, paneProblems, blankLabels);
       const agents: LiveAgent[] = [];
       for (const agent of response.agents) {
         try {
@@ -102,7 +103,8 @@ export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
           agentProblems.push(`Skipped a Herdr agent record that cannot be read: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      report({ panes: paneProblems, agents: agentProblems });
+      // A pane with a blank label holds no session, so it is logged but never makes the listing unreadable for a launch.
+      report({ panes: [...paneProblems, ...blankLabels], agents: agentProblems });
       return { agents, owned, unreadable: [...paneProblems, ...agentProblems] };
     },
     async readPane(paneId) {

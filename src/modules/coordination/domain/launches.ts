@@ -96,15 +96,23 @@ export function endAgentThenRelease(pane: string): string {
   return `end the agent in pane ${pane}, then release the launch`;
 }
 
-/** The first registered session on the stream (or with the requested name) whose agent is live, as a refusal. */
-function registeredLive(registrations: readonly Registration[], server: LiveServer): string | undefined {
+/**
+ * The first registered session on the stream (or with the requested name) whose agent is live, as a refusal.
+ * An agent in the registered pane counts unless another session's open launch holds that pane: then the
+ * registration is stale and the agent there is not this session's. A live agent with the session's name counts
+ * wherever it is. Both ways out are offered, because a stale registration can be right to refuse too.
+ */
+function registeredLive(registrations: readonly Registration[], server: LiveServer, open: readonly LaunchRow[]): string | undefined {
   for (const entry of registrations) {
     const on = entry.stream === undefined ? "" : ` on stream ${entry.stream}`;
-    if (entry.paneId !== undefined && server.agents.some((agent) => agent.paneId === entry.paneId)) {
-      return `The session ${entry.session} is registered${on} and has a live agent in pane ${entry.paneId}; end that agent in pane ${entry.paneId} first`;
+    const inPane = entry.paneId === undefined ? undefined : server.agents.find((agent) => agent.paneId === entry.paneId);
+    const heldByOther = open.some((launch) => launch.pane === entry.paneId && launch.session !== entry.session);
+    if (inPane && !heldByOther) {
+      const who = inPane.name === undefined ? "with no name" : `named ${inPane.name}`;
+      return `The session ${entry.session} is registered${on} to pane ${entry.paneId}, where a live agent ${who} is running. If it is ${entry.session}'s agent, end it in pane ${entry.paneId}; if the registration is stale, register ${entry.session} again with its correct pane or stream. Then launch again`;
     }
-    const named = entry.paneId === undefined ? server.agents.find((agent) => agent.name === entry.session) : undefined;
-    if (named) return `The session ${entry.session} is registered${on} and has a live agent named ${entry.session} in pane ${named.paneId}; end that agent in pane ${named.paneId} first`;
+    const named = server.agents.find((agent) => agent.name === entry.session);
+    if (named) return `The session ${entry.session} is registered${on} and has a live agent named ${entry.session} in pane ${named.paneId}; end that agent in pane ${named.paneId}, or register ${entry.session} again with its correct pane or stream, then launch again`;
   }
   return undefined;
 }
@@ -119,6 +127,7 @@ export function refusalBeforeReserve(
   server: LiveServer,
   pane: PaneFacts | undefined,
   registrations: readonly Registration[],
+  open: readonly LaunchRow[] = [],
 ): string | undefined {
   if (server.unreadable && server.unreadable.length > 0) return unreadableMessage(server.unreadable);
   if (!pane) return `Pane ${request.pane} does not exist; the consumer creates the pane before it launches`;
@@ -136,7 +145,7 @@ export function refusalBeforeReserve(
   if (server.agents.some((agent) => agent.paneId === request.pane)) {
     return `Pane ${request.pane} already has a live agent; inspect it before launching`;
   }
-  return registeredLive(registrations, server);
+  return registeredLive(registrations, server, open);
 }
 
 function unreadableMessage(unreadable: readonly string[]): string {
