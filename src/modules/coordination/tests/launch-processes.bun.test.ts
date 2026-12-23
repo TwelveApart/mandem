@@ -50,7 +50,7 @@ function world(options: { startDelayMs: number; startLosesName: boolean }) {
     throw new Error("The service did not become healthy");
   }
   const fake = (): FakeState => JSON.parse(readFileSync(stateFile, "utf8")) as FakeState;
-  const body = (pane = "w1:p1", session = "builder-a") => ({ session, task: "issue:1", profile: "builder", pane, worktree, briefFile: join(worktree, "brief.md"), role: "engineer" });
+  const body = (pane = "w1:p1", session = "builder-a") => ({ session, stream: "issue:1", profile: "builder", pane, worktree, briefFile: join(worktree, "brief.md"), role: "engineer" });
   const post = (port: number, path: string, data: unknown) => fetch(`http://127.0.0.1:${port}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data) });
   const launches = async (port: number) => (await (await fetch(`http://127.0.0.1:${port}/launches`)).json()) as { session: string; state: string }[];
   return { dir, serve, healthy, fake, body, post, launches, database };

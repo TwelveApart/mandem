@@ -8,17 +8,20 @@ import { createSqliteLaunchStore } from "../infrastructure/sqlite-launch-store";
 import { fakeHerdr, type FakeAgent, type StartBehavior } from "./fakes/herdr";
 
 const request = (extra: Partial<LaunchRequest> = {}): LaunchRequest => ({
-  session: "builder-a", task: "issue:1", profile: "codex-builder", pane: "w4:p1", worktree: "/work/a", briefFile: "/work/a/brief.md", role: "engineer", ...extra,
+  session: "builder-a", stream: "issue:1", profile: "codex-builder", pane: "w4:p1", worktree: "/work/a", briefFile: "/work/a/brief.md", role: "engineer", ...extra,
 });
 
-function setup(agents: readonly FakeAgent[] = [], panes: readonly { paneId: string; label?: string; cwd?: string }[] = [{ paneId: "w4:p1", cwd: "/work/a" }, { paneId: "w5:p1", cwd: "/work/a" }]) {
+const defaultPanes = [{ paneId: "w4:p1", cwd: "/work/a" }, { paneId: "w5:p1", cwd: "/work/b" }, { paneId: "w6:p1", cwd: "/work/a" }];
+
+function setup(agents: readonly FakeAgent[] = [], panes: readonly { paneId: string; label?: string; cwd?: string }[] = defaultPanes, malformed: { panes?: unknown[]; agents?: unknown[] } = {}) {
   const db = new Database(":memory:");
   let time = Date.parse("2026-12-23T00:00:00Z");
   const store = createSqliteLaunchStore(db, () => new Date(time));
-  const herdr = fakeHerdr(agents, panes);
+  const herdr = fakeHerdr(agents, panes, malformed);
   const io = createHerdrPaneIo({ run: herdr.run, runAsync: herdr.runAsync });
   const registered: { session: string; role: string; pane: string; data?: Record<string, unknown> }[] = [];
-  const registeredPanes = new Map<string, string>();
+  /** The registry as the service sees it: one entry per session, last write wins. */
+  const registry = new Map<string, { session: string; stream?: string; paneId?: string }>();
   const prepared: LaunchRequest[] = [];
   const failures = { policy: false, register: false, validate: false };
   const make = () => createLauncher({
@@ -32,14 +35,20 @@ function setup(agents: readonly FakeAgent[] = [], panes: readonly { paneId: stri
     } },
     registry: {
       validate() { if (failures.validate) throw new Error("stream must be a nonempty single line"); },
-      async registeredPane(session) { return registeredPanes.get(session); },
+      async registrations(session, stream) { return [...registry.values()].filter((entry) => entry.session === session || entry.stream === stream); },
       async register(input) {
         if (failures.register) throw new Error("registry is down");
         registered.push(input);
+        const stream = input.data?.stream;
+        registry.set(input.session, { session: input.session, ...(typeof stream === "string" ? { stream } : {}), paneId: input.pane });
+      },
+      async clearPane(session, pane) {
+        const entry = registry.get(session);
+        if (entry?.paneId === pane) registry.set(session, { session, ...(entry.stream ? { stream: entry.stream } : {}) });
       },
     },
   });
-  return { db, store, herdr, registered, registeredPanes, prepared, failures, launcher: make(), make,
+  return { db, store, herdr, registered, registry, prepared, failures, launcher: make(), make,
     start: (behavior: StartBehavior) => herdr.setStart(behavior), advance: (ms: number) => { time += ms; } };
 }
 
@@ -47,10 +56,10 @@ const afterDeadline = 91_000;
 
 test("a launch reserves, starts once, confirms, names the agent and registers the session", async () => {
   const f = setup();
-  const row = await f.launcher.launch(request({ data: { stream: "issue:1", ownerRole: "orchestrator" } }));
-  expect(row).toMatchObject({ session: "builder-a", task: "issue:1", profile: "codex-builder", pane: "w4:p1", kind: "codex", state: "confirmed", worktree: "/work/a" });
+  const row = await f.launcher.launch(request({ data: { ownerRole: "orchestrator" } }));
+  expect(row).toMatchObject({ session: "builder-a", stream: "issue:1", profile: "codex-builder", pane: "w4:p1", kind: "codex", state: "confirmed", worktree: "/work/a" });
   expect(f.herdr.starts).toEqual([{ name: "builder-a", kind: "codex", pane: "w4:p1", args: ["--brief-file", "/work/a/brief.md"], timeout: "60000" }]);
-  expect(f.registered).toEqual([{ session: "builder-a", role: "engineer", pane: "w4:p1", data: { stream: "issue:1", ownerRole: "orchestrator" } }]);
+  expect(f.registered).toEqual([{ session: "builder-a", role: "engineer", pane: "w4:p1", data: { ownerRole: "orchestrator", stream: "issue:1" } }]);
 });
 
 test("every check that can refuse leaves no row, no start and no registration", async () => {
@@ -60,7 +69,9 @@ test("every check that can refuse leaves no row, no start and no registration", 
   await expect(f.launcher.launch(request())).rejects.toThrow("not trusted");
   f.failures.policy = false;
   f.failures.validate = true;
-  await expect(f.launcher.launch(request({ data: { stream: 64 } }))).rejects.toThrow("nonempty single line");
+  await expect(f.launcher.launch(request({ stream: "bad" }))).rejects.toThrow("nonempty single line");
+  await expect(f.launcher.launch(request({ stream: "   " }))).rejects.toThrow(/stream/u);
+  await expect(f.launcher.launch(request({ data: { stream: "other" } }))).rejects.toThrow(/must not carry a stream/u);
   f.failures.validate = false;
   await expect(f.launcher.launch(request({ session: "Builder_A" }))).rejects.toThrow(/session name/u);
   await expect(f.launcher.launch(request({ session: `x${"a".repeat(32)}` }))).rejects.toThrow(/session name/u);
@@ -73,21 +84,43 @@ test("every check that can refuse leaves no row, no start and no registration", 
   expect(f.registered).toEqual([]);
 });
 
-test("a session registered to a pane with a live agent is refused, even if Herdr gives that agent no name", async () => {
-  const f = setup([{ paneId: "w9:p1", kind: "codex", status: "working" }]);
-  f.registeredPanes.set("builder-a", "w9:p1");
-  await expect(f.launcher.launch(request())).rejects.toThrow(/registered to pane w9:p1.*live agent/u);
+test("a registered session with a live agent holds its stream and its name, however it was started and whatever the agent is called", async () => {
+  const f = setup([{ paneId: "w9:p1", kind: "codex", status: "working" }, { paneId: "w9:p2", kind: "codex", status: "working", name: "unregistered-pane" }]);
+  f.registry.set("old", { session: "old", stream: "issue:1", paneId: "w9:p1" }); // registered by hand, never launched through Mandem
+  await expect(f.launcher.launch(request({ session: "new" }))).rejects.toThrow(/session old is registered on stream issue:1.*live agent in pane w9:p1.*end that agent in pane w9:p1/su);
+  f.registry.set("builder-a", { session: "builder-a", stream: "issue:9", paneId: "w9:p1" }); // the same session, now on another stream
+  await expect(f.launcher.launch(request({ stream: "issue:2" }))).rejects.toThrow(/session builder-a is registered on stream issue:9.*live agent in pane w9:p1/su);
+  f.registry.set("nopane", { session: "nopane", stream: "issue:3" }); // no registered pane: judged by name
+  f.herdr.addAgent({ paneId: "w9:p3", kind: "claude", status: "idle", name: "nopane" });
+  await expect(f.launcher.launch(request({ session: "new", stream: "issue:3" }))).rejects.toThrow(/session nopane is registered on stream issue:3.*live agent named nopane in pane w9:p3/su);
   expect(await f.store.list()).toEqual([]);
-  f.registeredPanes.set("builder-a", "w9:p7"); // its old pane has no agent any more
+  f.registry.set("old", { session: "old", stream: "issue:1", paneId: "w9:p7" }); // its pane has no agent any more
+  f.registry.set("builder-a", { session: "builder-a", stream: "issue:9", paneId: "w9:p8" });
   expect((await f.launcher.launch(request())).state).toBe("confirmed");
 });
 
-test("a launch belongs to a task: a second session for the same task, the same session, or the same pane is refused", async () => {
+test("a stream is trimmed, and two spellings of it cannot hide one launch from the other", async () => {
+  const f = setup();
+  expect((await f.launcher.launch(request({ stream: "  issue:1 " }))).stream).toBe("issue:1");
+  await expect(f.launcher.launch(request({ session: "builder-b", pane: "w5:p1", worktree: "/work/b", stream: "issue:1  " }))).rejects.toThrow(/Stream issue:1 is held by the confirmed launch for builder-a/u);
+  expect(f.registered[0]?.data).toMatchObject({ stream: "issue:1" });
+});
+
+test("a worktree held by another open launch is refused, and is free again once that launch is released", async () => {
   const f = setup();
   await f.launcher.launch(request());
-  await expect(f.launcher.launch(request({ pane: "w5:p1" }))).rejects.toThrow(/launch for builder-a is confirmed/u);
-  await expect(f.launcher.launch(request({ session: "builder-b", pane: "w5:p1" }))).rejects.toThrow(/task issue:1 is held by the confirmed launch for builder-a/u);
-  await expect(f.launcher.launch(request({ session: "builder-b", task: "issue:2" }))).rejects.toThrow(/Pane w4:p1 is held by the confirmed launch for builder-a/u);
+  await expect(f.launcher.launch(request({ session: "builder-b", stream: "issue:2", pane: "w6:p1" }))).rejects.toThrow(/Worktree \/work\/a is held by the confirmed launch for builder-a/u);
+  f.herdr.run(["pane", "close", "w4:p1"]);
+  await f.launcher.release("builder-a", { confirmNoAgent: true });
+  expect((await f.launcher.launch(request({ session: "builder-b", stream: "issue:2", pane: "w6:p1" }))).state).toBe("confirmed");
+});
+
+test("a launch belongs to a stream: a second session for the same stream, the same session, or the same pane is refused", async () => {
+  const f = setup();
+  await f.launcher.launch(request());
+  await expect(f.launcher.launch(request({ pane: "w5:p1", worktree: "/work/b" }))).rejects.toThrow(/launch for builder-a is confirmed/u);
+  await expect(f.launcher.launch(request({ session: "builder-b", pane: "w5:p1", worktree: "/work/b" }))).rejects.toThrow(/Stream issue:1 is held by the confirmed launch for builder-a/u);
+  await expect(f.launcher.launch(request({ session: "builder-b", stream: "issue:2", worktree: "/work/b" }))).rejects.toThrow(/Pane w4:p1 is held by the confirmed launch for builder-a/u);
   expect(f.herdr.starts).toHaveLength(1);
 });
 
@@ -185,7 +218,7 @@ test("recovery leaves the row uncertain when a differently named agent is in the
 test("recover on a confirmed launch whose agent is gone says the pane is empty and points to release", async () => {
   const f = setup();
   await f.launcher.launch(request());
-  expect(await f.launcher.recover("builder-a")).toMatchObject({ adopted: false, reason: "already confirmed" });
+  expect(await f.launcher.recover("builder-a")).toMatchObject({ adopted: false, reason: expect.stringContaining("already confirmed") });
   f.herdr.run(["pane", "close", "w4:p1"]);
   const result = await f.launcher.recover("builder-a");
   expect(result.reason).toMatch(/confirmed.*pane w4:p1 is empty.*release/su);
@@ -201,13 +234,13 @@ test("a registry failure after the agent started is uncertain, and recovery regi
   expect(f.herdr.starts).toHaveLength(1);
 });
 
-test("a restart treats a launch that was reserved or starting as uncertain, with a deadline that still holds the release", async () => {
+test("a restart treats a launch that was starting as uncertain, with a deadline that still holds the release", async () => {
   const f = setup();
   const deadlineAt = "2026-12-23T00:01:30.000Z";
   const base = { kind: "codex", role: "engineer", profile: "codex-builder", worktree: "/work/a", briefFile: "/work/a/brief.md", reservedAt: "2026-12-23T00:00:00.000Z", deadlineAt };
-  const first = await f.store.reserve({ ...base, session: "builder-a", task: "issue:1", pane: "w4:p1" });
-  await f.store.move(first.row.id, ["reserved"], "starting");
-  await f.store.reserve({ ...base, session: "builder-b", task: "issue:2", pane: "w5:p1" });
+  await f.store.reserve({ ...base, session: "builder-a", stream: "issue:1", pane: "w4:p1" });
+  await f.store.reserve({ ...base, session: "builder-b", stream: "issue:2", pane: "w5:p1", worktree: "/work/b" });
+  expect((await f.store.get("builder-a"))?.state).toBe("starting");
   await f.make().settleAfterRestart();
   expect((await f.store.get("builder-a"))?.state).toBe("uncertain");
   expect((await f.store.get("builder-b"))?.state).toBe("uncertain");
@@ -230,4 +263,74 @@ test("a refused launch is a LaunchRefused, so the caller can tell nothing starte
   await f.launcher.launch(request());
   const failure: unknown = await f.launcher.launch(request()).then(() => undefined, (error: unknown) => error);
   expect(failure).toBeInstanceOf(LaunchRefused);
+});
+
+test("a finished agent that stays in its pane has one way out in every message: end the agent, then release", async () => {
+  const f = setup();
+  await f.launcher.launch(request());
+  const agent = f.herdr.agents.find((candidate) => candidate.paneId === "w4:p1");
+  if (agent) agent.status = "done";
+  const way = /end the agent in pane w4:p1, then release/u;
+  await expect(f.launcher.launch(request())).rejects.toThrow(way);
+  await expect(f.launcher.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(way);
+  expect((await f.launcher.recover("builder-a")).reason).toMatch(way);
+  // The same for an uncertain launch whose pane holds an agent that is not the launched one.
+  const g = setup();
+  g.start("fails");
+  await g.launcher.launch(request()).catch(() => undefined);
+  g.herdr.addAgent({ paneId: "w4:p1", kind: "claude", status: "idle", cwd: "/work/a" });
+  expect((await g.launcher.recover("builder-a")).reason).toMatch(way);
+  g.advance(afterDeadline);
+  await expect(g.launcher.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(way);
+});
+
+test("release clears the registered pane of the released session, so a reused pane never points the old session at another agent", async () => {
+  const f = setup();
+  await f.launcher.launch(request());
+  expect(f.registry.get("builder-a")?.paneId).toBe("w4:p1");
+  f.herdr.run(["pane", "close", "w4:p1"]);
+  await f.launcher.release("builder-a", { confirmNoAgent: true });
+  expect(f.registry.get("builder-a")).toEqual({ session: "builder-a", stream: "issue:1" });
+  // The pane ID is reused by another builder, and the first session launches again on another pane.
+  f.herdr.addAgent({ paneId: "w4:p1", kind: "codex", status: "working", name: "builder-b", cwd: "/work/a" });
+  expect((await f.launcher.launch(request({ stream: "issue:2", pane: "w5:p1", worktree: "/work/b" }))).state).toBe("confirmed");
+});
+
+test("release keeps a registered pane that is not the launch's pane", async () => {
+  const f = setup();
+  await f.launcher.launch(request());
+  f.registry.set("builder-a", { session: "builder-a", stream: "issue:1", paneId: "w9:p9" });
+  f.herdr.run(["pane", "close", "w4:p1"]);
+  await f.launcher.release("builder-a", { confirmNoAgent: true });
+  expect(f.registry.get("builder-a")?.paneId).toBe("w9:p9");
+});
+
+test("a reservation time in the future restarts the deadline from now, once, so a wrong clock cannot lock a launch", async () => {
+  const f = setup();
+  const threeYears = 3 * 365 * 24 * 3_600_000;
+  f.advance(threeYears); // the clock is wrong at the reservation
+  f.start("fails");
+  await f.launcher.launch(request()).catch(() => undefined);
+  f.advance(-threeYears); // and then corrected
+  await expect(f.launcher.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(/before 2026-12-23T00:01:30.000Z/u);
+  f.advance(10_000); // asking again does not restart it again
+  await expect(f.launcher.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(/before 2026-12-23T00:01:30.000Z/u);
+  f.advance(afterDeadline);
+  expect((await f.launcher.release("builder-a", { confirmNoAgent: true })).state).toBe("released");
+});
+
+test("launch and release refuse when Herdr's listing holds a record that cannot be read", async () => {
+  const f = setup([], defaultPanes, { agents: [{ pane_id: "w9:p1", agent_status: "idle", name: null }] });
+  await expect(f.launcher.launch(request())).rejects.toThrow(/cannot be read/u);
+  expect(await f.store.list()).toEqual([]);
+  expect(f.herdr.starts).toEqual([]);
+  const g = setup();
+  g.start("fails");
+  await g.launcher.launch(request()).catch(() => undefined);
+  g.advance(afterDeadline);
+  const unreadable = fakeHerdr([], defaultPanes, { agents: [{ pane_id: "w4:p1", agent_status: "idle", name: null }] });
+  const h = createLauncher({ store: g.store, herdr: createHerdrPaneIo({ run: unreadable.run, runAsync: unreadable.runAsync }), now: () => new Date(Date.parse("2026-12-23T00:05:00Z")),
+    policy: { async prepare() { throw new Error("unused"); } }, registry: { validate() { /* unused */ }, async registrations() { return []; }, async register() { /* unused */ }, async clearPane() { /* unused */ } } });
+  await expect(h.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(/cannot be read/u);
+  expect((await g.store.get("builder-a"))?.state).toBe("uncertain");
 });

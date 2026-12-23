@@ -103,7 +103,7 @@ export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
         }
       }
       report({ panes: paneProblems, agents: agentProblems });
-      return { agents, owned };
+      return { agents, owned, unreadable: [...paneProblems, ...agentProblems] };
     },
     async readPane(paneId) {
       const response = result(await runAsync(["pane", "list"]));

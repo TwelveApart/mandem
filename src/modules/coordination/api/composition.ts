@@ -22,6 +22,7 @@ import { createStreamMonitor } from "../application/stream-monitor";
 import { createHerdrPaneIo } from "../infrastructure/herdr-pane";
 import { wakeRoute } from "../domain/live-agents";
 import { createLauncher } from "../application/launcher";
+import type { Registration } from "../domain/launches";
 import { claimDatabase } from "../infrastructure/database-owner";
 import { createProblemLog } from "../infrastructure/problem-log";
 import type { LaunchPolicy } from "../application/ports/launch-effects";
@@ -76,7 +77,6 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
   const reviewOptions = options.reviewConfigPath ? loadReviewConfiguration(options.reviewConfigPath) : options.reviews;
   const port = options.port ?? Number(process.env.COORD_SERVICE_PORT ?? 8991);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Port must be an integer between 0 and 65535");
-  mkdirSync(dirname(databasePath), { recursive: true, mode: 0o700 });
   const stores = openCoordinationStores(databasePath);
   chmodSync(databasePath, 0o600);
   const subscriptions = createSubscriptions();
@@ -92,21 +92,33 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
   } }) : undefined;
   const paneQueue = paneIo ? createPaneQueue(paneIo) : undefined;
   const launchPolicy = options.launchConfigPath ? loadLaunchPolicy(options.launchConfigPath) : options.launchPolicy;
-  if (launchPolicy && !paneIo) throw new Error("Launching needs Herdr; start the service with Herdr enabled");
   const launcher = launchPolicy && paneIo ? createLauncher({
     store: stores.launchStore, herdr: paneIo, policy: launchPolicy, now: options.now,
     registry: {
       validate(session, role, data) { prepareRegistration(session, role, data); },
-      async registeredPane(session) {
-        const pane = (await stores.sessionStore.get(session))?.data?.herdrPaneId;
-        return typeof pane === "string" ? pane : undefined;
+      async registrations(session, stream) {
+        const found: Registration[] = [];
+        for (const record of await stores.sessionStore.list()) {
+          const registeredStream = typeof record.data?.stream === "string" ? record.data.stream.trim() : undefined;
+          if (record.session !== session && registeredStream !== stream) continue;
+          found.push({ session: record.session, ...(registeredStream ? { stream: registeredStream } : {}),
+            ...(typeof record.data?.herdrPaneId === "string" ? { paneId: record.data.herdrPaneId } : {}) });
+        }
+        return found;
+      },
+      async clearPane(session, pane) {
+        const record = await stores.sessionStore.get(session);
+        if (!record?.data || record.data.herdrPaneId !== pane) return;
+        const rest = { ...record.data };
+        delete rest.herdrPaneId;
+        await stores.sessionStore.register({ session, role: record.role, data: rest });
       },
       async register({ session, role, pane, data }) {
         await stores.sessionStore.register({ session, role, data: prepareRegistration(session, role, { ...data, herdrPaneId: pane }) });
       },
     },
   }) : undefined;
-  // A launch that was reserved or starting when the last process stopped cannot be trusted. This runs before any request.
+  // A launch that was starting when the last process stopped cannot be trusted. This runs before any request.
   void launcher?.settleAfterRestart();
   let wakeFailures = 0;
   let lastWakeError: string | undefined;

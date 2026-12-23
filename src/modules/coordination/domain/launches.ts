@@ -1,21 +1,21 @@
 /** @fileoverview Launch states, the moves between them, and the pure rules that keep one launch from becoming two. */
 import type { LiveServer } from "./live-agents";
 
-export const launchStates = ["reserved", "starting", "confirmed", "uncertain", "released"] as const;
+export const launchStates = ["starting", "confirmed", "uncertain", "released"] as const;
 export type LaunchState = (typeof launchStates)[number];
 
 /** What a caller asks for. Every field is explicit: Mandem has no default for any of them, and a request never carries a command. */
 export interface LaunchRequest {
   readonly session: string;
-  /** The task the agent works on, such as a stream. At most one launch is open for a task. */
-  readonly task: string;
+  /** The stream the agent works on, which is also the launch's task: at most one launch is open for it. Mandem registers the session on it. */
+  readonly stream: string;
   /** The name of a profile in the consumer's configuration. */
   readonly profile: string;
   readonly pane: string;
   readonly worktree: string;
   readonly briefFile: string;
   readonly role: string;
-  /** Registration data, as for `mandem session register --data`. */
+  /** Registration data, as for `mandem session register --data`. It must not carry a stream: the launch's stream is the request's. */
   readonly data?: Record<string, unknown>;
 }
 
@@ -33,7 +33,7 @@ export interface LaunchSpec {
 
 export interface NewLaunch {
   readonly session: string;
-  readonly task: string;
+  readonly stream: string;
   readonly profile: string;
   readonly pane: string;
   readonly worktree: string;
@@ -63,7 +63,6 @@ export class LaunchUncertain extends Error {
 
 /** A move not listed here never happens. A released launch is final; a new launch reserves a new row. */
 const moves: Readonly<Record<LaunchState, readonly LaunchState[]>> = {
-  reserved: ["starting", "uncertain"],
   starting: ["confirmed", "uncertain"],
   uncertain: ["confirmed", "released"],
   confirmed: ["released"],
@@ -85,17 +84,43 @@ export interface PaneFacts {
   readonly folder?: string;
 }
 
+/** One registered session, as the registry holds it, however it was started. */
+export interface Registration {
+  readonly session: string;
+  readonly stream?: string;
+  readonly paneId?: string;
+}
+
+/** The way out for an agent that is finished, or is not the launched one. It is the same in every message. */
+export function endAgentThenRelease(pane: string): string {
+  return `end the agent in pane ${pane}, then release the launch`;
+}
+
+/** The first registered session on the stream (or with the requested name) whose agent is live, as a refusal. */
+function registeredLive(registrations: readonly Registration[], server: LiveServer): string | undefined {
+  for (const entry of registrations) {
+    const on = entry.stream === undefined ? "" : ` on stream ${entry.stream}`;
+    if (entry.paneId !== undefined && server.agents.some((agent) => agent.paneId === entry.paneId)) {
+      return `The session ${entry.session} is registered${on} and has a live agent in pane ${entry.paneId}; end that agent in pane ${entry.paneId} first`;
+    }
+    const named = entry.paneId === undefined ? server.agents.find((agent) => agent.name === entry.session) : undefined;
+    if (named) return `The session ${entry.session} is registered${on} and has a live agent named ${entry.session} in pane ${named.paneId}; end that agent in pane ${named.paneId} first`;
+  }
+  return undefined;
+}
+
 /**
  * Why a request must not reserve, judged from the live server, the pane and the registry alone. Open launches that
- * hold the task, session or pane are the store's concern. The caller runs these before any row exists.
+ * hold the stream, session, pane or worktree are the store's concern. The caller runs these before any row exists.
  */
 export function refusalBeforeReserve(
   request: LaunchRequest,
   spec: Pick<LaunchSpec, "worktree">,
   server: LiveServer,
   pane: PaneFacts | undefined,
-  registeredPane: string | undefined,
+  registrations: readonly Registration[],
 ): string | undefined {
+  if (server.unreadable && server.unreadable.length > 0) return unreadableMessage(server.unreadable);
   if (!pane) return `Pane ${request.pane} does not exist; the consumer creates the pane before it launches`;
   if (pane.folder !== undefined && pane.folder !== spec.worktree) {
     return `The folder of pane ${request.pane} is ${pane.folder}, not ${spec.worktree}; open the pane in the worktree before launching`;
@@ -111,17 +136,21 @@ export function refusalBeforeReserve(
   if (server.agents.some((agent) => agent.paneId === request.pane)) {
     return `Pane ${request.pane} already has a live agent; inspect it before launching`;
   }
-  if (registeredPane && server.agents.some((agent) => agent.paneId === registeredPane)) {
-    return `The session ${request.session} is registered to pane ${registeredPane}, which has a live agent; that agent is running, whatever its name`;
-  }
-  return undefined;
+  return registeredLive(registrations, server);
 }
 
-export function blockedBy(row: LaunchRow, request: { readonly session: string; readonly task: string; readonly pane: string }): string {
+function unreadableMessage(unreadable: readonly string[]): string {
+  return `Herdr's listing holds a record that cannot be read (${unreadable[0]}), so Mandem cannot tell whether an agent is running; fix the record, then try again`;
+}
+
+export function blockedBy(row: LaunchRow, request: { readonly session: string; readonly stream: string; readonly pane: string }): string {
   const detail = row.detail ? ` (${row.detail})` : "";
-  if (row.session === request.session) return `The launch for ${row.session} is ${row.state}${detail}; recover or release it before launching again`;
-  if (row.task === request.task) return `The task ${request.task} is held by the ${row.state} launch for ${row.session}${detail}; recover or release that launch first`;
-  return `Pane ${request.pane} is held by the ${row.state} launch for ${row.session}${detail}; recover or release that launch first`;
+  const next = row.state === "uncertain" ? "recover or release it"
+    : row.state === "confirmed" ? `if its work is finished, ${endAgentThenRelease(row.pane)}`
+      : "wait for it to finish";
+  if (row.session === request.session) return `The launch for ${row.session} is ${row.state}${detail}; ${next}`;
+  const held = row.stream === request.stream ? `Stream ${request.stream}` : row.pane === request.pane ? `Pane ${request.pane}` : `Worktree ${row.worktree}`;
+  return `${held} is held by the ${row.state} launch for ${row.session}${detail}; ${next}`;
 }
 
 function ready(agent: { readonly state: { readonly kind: string } }): boolean {
@@ -141,10 +170,10 @@ export function recoveryFor(row: LaunchRow, server: LiveServer): Recovery {
   const agent = server.agents.find((candidate) => candidate.paneId === row.pane);
   if (!agent) return { kind: "wait", empty: true, reason: `Pane ${row.pane} has no agent` };
   if (agent.name !== undefined && agent.name !== row.session) {
-    return { kind: "wait", reason: `Pane ${row.pane} holds an agent named ${agent.name}, not ${row.session}; inspect it` };
+    return { kind: "wait", reason: `Pane ${row.pane} holds an agent named ${agent.name}, not ${row.session}, so it is not the one this launch started; ${endAgentThenRelease(row.pane)}` };
   }
   if (agent.kind !== row.kind) {
-    return { kind: "wait", reason: `Pane ${row.pane} holds a ${agent.kind ?? "unknown"} agent, not ${row.kind}, so it is not the one this launch started; inspect it` };
+    return { kind: "wait", reason: `Pane ${row.pane} holds a ${agent.kind ?? "unknown"} agent, not ${row.kind}, so it is not the one this launch started; ${endAgentThenRelease(row.pane)}` };
   }
   if (agent.state.kind === "blocked") {
     return { kind: "wait", reason: `The agent in pane ${row.pane} is waiting for an answer; a person must answer it in that pane, then recover again` };
@@ -157,14 +186,15 @@ export function recoveryFor(row: LaunchRow, server: LiveServer): Recovery {
 
 /** Why a launch cannot be released now, or undefined when it can. */
 export function releaseProblem(row: LaunchRow, server: LiveServer, now: Date): string | undefined {
+  if (server.unreadable && server.unreadable.length > 0) return unreadableMessage(server.unreadable);
   const deadline = Date.parse(row.deadlineAt);
   if (row.state === "uncertain" && now.getTime() < deadline) {
     return `The launch for ${row.session} cannot be released before ${row.deadlineAt}: its start may still be running, and an empty pane proves nothing yet`;
   }
   if (server.agents.some((agent) => agent.paneId === row.pane)) {
-    return `An agent is running in pane ${row.pane}; recover the launch instead of releasing it`;
+    return `An agent is running in pane ${row.pane}; recover the launch if it is the launched agent, otherwise ${endAgentThenRelease(row.pane)}`;
   }
   const named = server.agents.find((agent) => agent.name === row.session);
-  if (named) return `A live agent named ${row.session} is running in pane ${named.paneId}, not in the launch's pane; the pane may have moved. Inspect it before releasing`;
+  if (named) return `A live agent named ${row.session} is running in pane ${named.paneId}, not in the launch's pane; ${endAgentThenRelease(named.paneId)}`;
   return undefined;
 }

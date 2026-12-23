@@ -39,8 +39,8 @@ function parseProfile(name: string, value: unknown): Profile {
   const args = strings(input.args ?? [], `${name} args`);
   const trustCheck = input.trustCheck === undefined ? undefined : strings(input.trustCheck, `${name} trustCheck`);
   if (trustCheck && trustCheck.length === 0) throw new Error(`Launch profile ${name}: trustCheck must name a program`);
-  if (trustCheck && !isAbsolute(trustCheck[0] ?? "") && !(trustCheck[0] ?? "").startsWith("{")) {
-    throw new Error(`Launch profile ${name}: the trustCheck program must be an absolute path, so it cannot run from the worktree being checked`);
+  if (trustCheck && (!isAbsolute(trustCheck[0] ?? "") || /\{(session|pane|worktree|briefFile)\}/u.test(trustCheck[0] ?? ""))) {
+    throw new Error(`Launch profile ${name}: the trustCheck program must be an absolute path with no {token} in it, so it cannot run from the worktree being checked`);
   }
   return {
     kind: input.kind, args, ...(trustCheck ? { trustCheck } : {}),
@@ -89,9 +89,8 @@ export function loadLaunchPolicy(path: string): LaunchPolicy {
       try { brief = readFileSync(request.briefFile, "utf8"); } catch { throw new Error(`The brief file ${request.briefFile} cannot be read`); }
       if (brief.trim() === "") throw new Error(`The brief file ${request.briefFile} is empty`);
       if (profile.trustCheck) {
-        const [program, ...args] = fill(profile.trustCheck, request, worktree);
-        if (!isAbsolute(program ?? "")) throw new Error(`The trust check failed: its program ${program} is not an absolute path`);
-        try { await execute(program ?? "", args, { cwd: worktree, timeout: profile.trustTimeoutMs, killSignal: "SIGKILL" }); }
+        const [program = "", ...args] = [profile.trustCheck[0] ?? "", ...fill(profile.trustCheck.slice(1), request, worktree)];
+        try { await execute(program, args, { cwd: worktree, timeout: profile.trustTimeoutMs, killSignal: "SIGKILL" }); }
         catch (error) {
           const stderr = error instanceof Error && "stderr" in error && typeof error.stderr === "string" ? error.stderr.trim() : "";
           const killed = error instanceof Error && "killed" in error && error.killed === true;
