@@ -92,7 +92,7 @@ describe("record review", () => {
     const cases: readonly { readonly change: Record<string, string>; readonly message: RegExp; readonly notMessage?: RegExp }[] = [
       { change: { state: "CLOSED" }, message: /is CLOSED.*Reopen it/u },
       { change: { state: "MERGED" }, message: /has been merged.*No review can be recorded/u, notMessage: /Reopen|Retarget/u },
-      { change: { baseRefName: "staging" }, message: /targets staging.*Retarget it to main/u },
+      { change: { baseRefName: "staging" }, message: /targets staging.*Retarget it to main, get a fresh review of its full diff against main, then record that review/u },
     ];
     for (const { change, message, notMessage } of cases) {
       const github = fakeGithub(head);

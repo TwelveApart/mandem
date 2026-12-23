@@ -70,7 +70,7 @@ export async function reviewFromArguments(arguments_: readonly string[]): Promis
 function notReviewable(facts: PullRequestFacts): string {
   if (facts.state === "MERGED") return "The pull request has been merged. No review can be recorded.";
   if (facts.state !== "OPEN") return `The pull request is ${facts.state}, not OPEN. Reopen it, then record the review.`;
-  return `The pull request targets ${facts.baseRefName}, not main. Retarget it to main, then record the review.`;
+  return `The pull request targets ${facts.baseRefName}, not main. Retarget it to main, get a fresh review of its full diff against main, then record that review.`;
 }
 
 async function post(gh: GhClient, path: string, body: unknown): Promise<{ readonly ok: true; readonly output: string } | { readonly ok: false; readonly reason: string }> {
