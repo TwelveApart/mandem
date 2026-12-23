@@ -56,7 +56,7 @@ test("CLI errors exit unsuccessfully instead of silently returning an empty inbo
 test("a failed Herdr wake keeps the persisted message and exposes the failure in health", async () => {
   const dir = mkdtempSync(join(tmpdir(), "mandem-wake-"));
   const service = startCoordinationServer({databasePath:join(dir,"coord.sqlite"),port:0,
-    herdr:{parentPaneId:"w1:p1",workspaceId:"w1",run: () => {throw new Error("agent blocked");}}});
+    herdr:{parentPaneId:"w1:p1",run: () => {throw new Error("agent blocked");}}});
   const post = (path: string, body: unknown) => fetch(service.url + path, {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
   try {
     await post("/sessions/register",{session:"engineer",role:"engineer",data:{herdrPaneId:"w1:p2"}});

@@ -40,17 +40,33 @@ The initial slice retains messages indefinitely; the owner must monitor disk spa
 ## Herdr
 
 Start the service inside a Herdr pane to enable pane launch, kill and delivery wakes.
-The adapter uses the inherited workspace and parent pane IDs. It splits without
-changing focus, labels owned panes `mandem:SESSION`, and rediscovers those labels
-after restart. The existing `window` request field remains accepted for compatibility;
-all panes stay in the service's inherited workspace and parent tab in this slice.
-`fresh: true` replaces an existing owned pane. Only owned labels can be killed.
+The adapter lists panes and agents on the whole Herdr server, so sessions in any workspace
+are found, observed and woken. It needs no workspace. Only launching a pane needs a parent
+pane, which is the service's own pane when it runs in one. A launch splits without changing
+focus and labels the new pane `mandem:SESSION`. Mandem owns a pane only when its label
+starts with `mandem:`, in any workspace, and rediscovers those labels after restart. The
+existing `window` request field remains accepted for compatibility; a launched pane stays
+in the parent pane's workspace and tab. `fresh: true` replaces an existing owned pane. Only
+owned labels can be killed. Two owned panes with one label are ambiguous: launching or killing
+that label fails, and so does a wake to the session of that name.
 
-For an existing agent pane, register with `--pane HERDR_PANE_ID`. A message on
-`session:SESSION` wakes that registered pane, or an owned pane with that session label,
-through `herdr agent prompt`. Other topics are available through polling and SSE.
-No pane is required for durable delivery. The adapter runs the supplied shell command;
-Mandem does not select or call a model provider. Adapter tests use a fake Herdr.
+A message on `session:SESSION` is delivered by one rule with four cases. A session registered
+with `--pane HERDR_PANE_ID` wakes the agent in that pane, whatever its name; the registration
+is trusted, so a different agent started in that pane is prompted too, and stream checks report
+it as an identity mismatch. A session registered without a pane wakes the one live agent whose
+name equals the session ID. A session that is not registered wakes the agent in its owned
+`mandem:SESSION` pane. An unregistered name that only a live agent happens to carry wakes
+nobody. Herdr never reuses a closed pane ID, so a stale registration fails. Two matches
+(including two owned panes with the session's label), or an owned pane whose agent exited,
+fail the wake. So does a `stream.need` that finds nobody. A failed wake names the session in
+`/health`, counts in `wakeFailures` and leaves the message in the inbox. An ordinary message to
+a registered session with no pane and no live agent is not a failure: such a session reads its
+inbox by polling. The agent kind (Claude or Codex) does not matter. A pane or agent record
+that cannot be read, or a blank `mandem:` label, is skipped and reported as `lastHerdrProblem`
+with the time it was last seen in `lastHerdrProblemAt`, and does not affect other sessions.
+It is logged when it changes, not on every listing, and it does not clear. A label shared by
+two panes is ambiguous only for that label. Other topics are available through polling and
+SSE. No pane is required for durable delivery. The adapter runs the supplied shell command; Mandem does not select or call a model provider. Adapter tests use a fake Herdr.
 
 ## Operation and verification
 

@@ -1,5 +1,7 @@
 /** @fileoverview Deterministic per-stream stall checks and accountable owner routing. */
-import type { DeliveryStatus, LiveAgent, SessionState, StopInput, StreamBinding, StreamReport, StreamSession, StopRecord, WaitingOn } from "../domain/streams";
+import type { DeliveryStatus, SessionState, StopInput, StreamBinding, StreamReport, StreamSession, StopRecord, WaitingOn } from "../domain/streams";
+import type { LiveServer } from "../domain/live-agents";
+import { matchLiveAgent } from "../domain/live-agents";
 import { ownerReference } from "../domain/stream-values";
 import type { Subscriptions } from "./ports/message-store";
 import type { StreamActivity, StreamDirectory, StreamStore } from "./ports/stream-store";
@@ -19,18 +21,17 @@ export function createStreamMonitor(options: { sessions: StreamDirectory; store:
     const report: StreamReport = { checkedAt, stalled: [], needs: [], claims: [], diagnostics: [] };
     const sessions = await options.sessions.list();
     const stops = await options.store.listStops();
-    let agents: LiveAgent[] = [];
+    let server: LiveServer = { agents: [], owned: {} };
     try {
       if (!options.activity) throw new Error("Herdr activity is unavailable; enable Herdr in the server pane");
-      agents = await options.activity.read();
+      server = await options.activity.read();
     } catch (error) { report.diagnostics.push(error instanceof Error ? error.message : String(error)); }
     function state(session: StreamSession): SessionState {
-      const candidates = agents.filter(agent => session.paneId ? agent.paneId === session.paneId : agent.name === session.session);
-      if (candidates.length > 1) return { kind: "ambiguous" };
-      const [agent] = candidates;
-      if (!agent) return { kind: "missing" };
-      if (agent.name && agent.name !== session.session) return { kind: "identity-mismatch" };
-      return agent.state;
+      const match = matchLiveAgent(server.agents, session, server.owned);
+      if (match.kind === "ambiguous") return { kind: "ambiguous" };
+      if (match.kind === "missing") return { kind: "missing" };
+      if (!match.nameMatches) return { kind: "identity-mismatch" };
+      return match.agent.state;
     }
     function owner(waiting: WaitingOn, binding: StreamBinding): string | undefined {
       const target = ownerReference(waiting, binding.ownerRole);

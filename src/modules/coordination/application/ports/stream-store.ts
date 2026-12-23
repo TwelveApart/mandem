@@ -1,6 +1,7 @@
 /** @fileoverview Typed persistence, registry and live activity boundaries for stream monitoring. */
-import type { LiveAgent, NewStopRecord, ObservableState, StaffingClaim, StopRecord, StreamDelivery, StreamObservation, StreamSession } from "../../domain/streams";
+import type { NewStopRecord, ObservableState, StaffingClaim, StopRecord, StreamDelivery, StreamObservation, StreamSession } from "../../domain/streams";
 import type { PlaneMessage } from "../../domain/types";
+import type { LiveServer } from "../../domain/live-agents";
 export interface StreamStore {
   saveStop(stop: NewStopRecord): Promise<StopRecord>;
   listStops(): Promise<StopRecord[]>;
@@ -10,5 +11,5 @@ export interface StreamStore {
   delivery(key: string): Promise<StreamDelivery | undefined>;
   routeOnce(key: string, owner: string, message: Omit<PlaneMessage, "id" | "ackedBy">): Promise<StreamDelivery & { created: boolean }>;
 }
-export interface StreamActivity { read(): Promise<LiveAgent[]>; }
+export interface StreamActivity { read(): Promise<LiveServer>; }
 export interface StreamDirectory { list(): Promise<StreamSession[]>; get(session: string): Promise<StreamSession | undefined>; }

@@ -15,7 +15,7 @@ function fixture() {
   const states: Record<string, string> = { engineer: "idle", other: "working", comm: "idle", orch: "working" };
   const wakes: string[][] = [];
   const options = { databasePath, port: 0, now: () => new Date(time),
-    herdr: { parentPaneId: "w1:p0", workspaceId: "w1", runAsync: async (args: string[]) => {
+    herdr: { parentPaneId: "w1:p0", runAsync: async (args: string[]) => {
       if (args[0] === "pane") return { result: { panes: [] } };
       if (args[1] === "list") {
         return { result: { agents: Object.entries(states).map(([name, agent_status]) => ({ name, agent_status, pane_id: `w1:p-${name}`, workspace_id: "w1" })) } };
@@ -95,8 +95,9 @@ test("concurrent polls through two SQLite connections create one owner message a
   await new Promise(resolve => setTimeout(resolve, 30)); expect(f.wakes).toHaveLength(1);
 });
 
-test("a routed need without a wake binding remains durable and reports one wake failure", async () => {
+test("a routed need without a live wake route remains durable and reports one wake failure", async () => {
   const f = fixture(); await f.register("engineer");
+  delete f.states.comm; // No live agent has the communicator's name, and it registered no pane.
   await f.post("/sessions/register", { session: "comm", role: "communicator" });
   await f.stop(); await f.check();
   await new Promise(resolve => setTimeout(resolve, 40));

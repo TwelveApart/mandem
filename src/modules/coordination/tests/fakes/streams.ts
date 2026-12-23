@@ -28,7 +28,7 @@ export function streamFixture() {
     },
   };
   const directory: StreamDirectory = { async list() { return sessions; }, async get(id) { return sessions.find(session => session.session === id); } };
-  const monitor = createStreamMonitor({ sessions: directory, store, subscriptions: createSubscriptions(), now: () => new Date(time), activity: { async read() { if (activityFailure) throw new Error("Herdr unavailable"); return agents; } } });
+  const monitor = createStreamMonitor({ sessions: directory, store, subscriptions: createSubscriptions(), now: () => new Date(time), activity: { async read() { if (activityFailure) throw new Error("Herdr unavailable"); return { agents, owned: {} }; } } });
   function addSession(session: string, role = "engineer", stream?: string, state = "working") {
     const parsed = parseStreamSession({ session, role, data: { herdrPaneId: `w1:p-${session}`, ...(stream ? { stream, ownerRole: "orchestrator", streamAssignment: `run-${session}` } : {}) } });
     sessions.push(parsed); agents.push(parseLiveAgent({ name: session, paneId: `w1:p-${session}`, state }));
