@@ -4,6 +4,7 @@ import {
   IndependentReviewError,
   assertReviewInput,
   decideMerge,
+  openOnMainProblem,
   parseCommitStatuses,
   parsePullRequestFacts,
   reviewComment,
@@ -80,7 +81,7 @@ describe("review input", () => {
 describe("GitHub response parsing", () => {
   it("parses statuses and pull request facts in GitHub's shape", () => {
     const parsed = parseCommitStatuses([status(2, "success", reviewContext, "2026-12-23T20:00:00Z")]);
-    expect(parsed).toEqual([{ id: 2, state: "success", context: reviewContext, createdAt: "2026-12-23T20:00:00Z", targetUrl: "https://github.com/TwelveApart/mandem/pull/65#issuecomment-1" }]);
+    expect(parsed).toEqual([{ id: 2, state: "success", context: reviewContext, createdAt: "2026-12-23T20:00:00Z" }]);
     expect(parsePullRequestFacts({ state: "OPEN", baseRefName: "main", headRefOid: head })).toEqual(pr);
   });
 
@@ -92,11 +93,20 @@ describe("GitHub response parsing", () => {
   });
 });
 
+describe("a pull request that can be reviewed", () => {
+  it("is open and targets main, and a problem names the state or the base", () => {
+    expect(openOnMainProblem(pr)).toBeUndefined();
+    expect(openOnMainProblem({ ...pr, state: "CLOSED" })).toMatch(/CLOSED, not OPEN/u);
+    expect(openOnMainProblem({ ...pr, state: "MERGED" })).toMatch(/MERGED, not OPEN/u);
+    expect(openOnMainProblem({ ...pr, baseRefName: "staging" })).toMatch(/targets staging, not main/u);
+  });
+});
+
 describe("merge decision", () => {
   const decide = (statuses: readonly unknown[], facts: PullRequestFacts = pr) => decideMerge(facts, head, parseCommitStatuses(statuses));
 
-  it("allows a merge on a success status and returns its link", () => {
-    expect(decide([status(1, "success", reviewContext, "2026-12-23T20:00:00Z")])).toMatchObject({ allowed: true });
+  it("allows a merge on a success status", () => {
+    expect(decide([status(1, "success", reviewContext, "2026-12-23T20:00:00Z")])).toEqual({ allowed: true });
   });
 
   it("lets a later changes-required verdict replace a clean one, whatever the array order", () => {

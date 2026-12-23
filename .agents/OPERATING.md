@@ -143,9 +143,14 @@ record, `response` holds the operator's own words (one line, at most 500 charact
 `evidence.channel` is `mandem-conversation` or `native-issue`, whichever is where the operator wrote
 them. `decision` records what the words mean. A changed plan needs a new approval.
 
-`apply-ruleset` still needs the operator's own standalone `APPROVED` or `DENIED` response in the
-active Mandem conversation. Before requesting it, state the action and its immutable target: the
-plan digest, ruleset digest, and implementation commit. Record the exact response in the native
+`apply-ruleset`, `set-issue-graph`, and `sync-issue-projection` still need the operator's own
+standalone `APPROVED` or `DENIED` response in the active Mandem conversation. Before requesting it,
+state the action and its immutable target. For `apply-ruleset` that is the plan digest, ruleset
+digest, and implementation commit. For `set-issue-graph` the target is what `bun run
+issue-graph:native:apply -- --file <manifest>` prints without `--apply`; that preview writes nothing.
+For `sync-issue-projection` it is what `bun run issue-graph:remote:sync -- --approval-issue <uuid>`
+prints. Without `--apply`, that sync command can still commit and push a transaction record to the
+native issue before it prints the target. Record the exact response in the native
 issue using `Mandem-Approval: v1`, push that issue ref, and verify the remote ref before acting. A
 changed target needs a new response. Do not substitute a GitHub approval, infer approval from
 broader wording, or require another account.
@@ -166,31 +171,35 @@ finding. The author fixes the other findings, or files each as a separate issue,
 The verdict is a GitHub commit status named `independent-review` on the reviewed head. The
 orchestrating agent records it with:
 
-    bun run review:record -- --repository <owner/name> --pull-request <number> --head <full-sha> \
+    bun run review:record -- --repository TwelveApart/mandem --pull-request <number> --head <full-sha> \
       --verdict clean --author-session <name> --reviewer-session <name> --review-file <path>
 
 Repeat `--author-session` for every session that wrote or revised the change. Use `--verdict
 changes-required` for a review that found something that must be fixed. The command refuses a
 reviewer who is also an author (ignoring case), an empty author list, a missing or empty review file,
-and a head that is not the pull request's current head. It first posts the review text as a pull
-request comment that names the head, the reviewer, the authors and the SHA-256 of the text. Then it
-posts the status, which links to that comment. A status is `success` for a clean review and `failure`
-for changes-required. If the comment fails, no status is posted. If the status fails, the comment
-stays and the command says so; run it again.
+a pull request that is not open or does not target `main`, and a head that is not the pull request's
+current head. Name the repository as `TwelveApart/mandem`; the old name `BrandonJF/mandem` may fail.
+It first posts the review text as a pull request comment that names the head, the reviewer, the
+authors and the SHA-256 of the text. Then it posts the status, which links to that comment. A status
+is `success` for a clean review and `failure` for changes-required. If the comment fails, no status
+is posted. If the status fails, the comment stays and the command says so; run it again.
 
 A later verdict on the same head replaces the earlier one, because the newest status decides. A new
-commit makes a new head with no status, so it needs a new review. The orchestrating agent also adds a
+commit makes a new head with no status, so it needs a new review. GitHub requires the branch to be up
+to date with `main` before it merges. Updating the branch makes a new head, so update the branch first
+and then ask for the review. The orchestrating agent also adds a
 short note to the native issue with `git issue comment`, naming the verdict, the head and the comment
 link. No code reads that note.
 
-Merge through `bun run pr:merge:reviewed -- --repository <owner/name> --pull-request <number> --head
+Merge through `bun run pr:merge:reviewed -- --repository TwelveApart/mandem --pull-request <number> --head
 <full-sha>`. The command checks that the pull request is open, targets `main` and is still at that
 head. It reads the newest `independent-review` status on that head and merges only when it is
 `success`, using GitHub's `--match-head-commit`. A missing, pending, error, failed or unreadable status
 refuses, and the message says what to do next. GitHub also refuses the merge until
 `repository-quality` passes on that head.
 
-The status records who reviewed, but the merge command cannot check it. It reads only the status.
+The comment records who reviewed, and the status does not. The merge command reads only the status,
+so it cannot check who reviewed.
 `review:record` refuses a reviewer who is an author, but anyone with write access can also post the
 status directly. The orchestrating agent is responsible for naming every author session accurately and
 for posting the status only through `review:record`. Making `independent-review` a required check in
