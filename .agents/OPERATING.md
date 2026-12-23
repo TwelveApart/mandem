@@ -163,50 +163,38 @@ be fixed. The reviewer did not write or revise the change and receives no conver
 author. An author never reviews its own pull request. A review is clean when it has no must-fix
 finding. The author fixes the other findings, or files each as a separate issue, before the merge.
 
-The orchestrating agent records each verdict in the native issue of the work, with the repository
-named as `git remote get-url origin` names it:
+The verdict is a GitHub commit status named `independent-review` on the reviewed head. The
+orchestrating agent records it with:
 
-    git issue comment <issue-id> -m "$(bun run review:record -- --issue <uuid> \
-      --repository <owner/name> --pull-request <number> --head <full-sha> --verdict clean \
-      --author-session <name> --reviewer-session <name> --review-file <path>)"
+    bun run review:record -- --repository <owner/name> --pull-request <number> --head <full-sha> \
+      --verdict clean --author-session <name> --reviewer-session <name> --review-file <path>
 
-Then it pushes that issue ref. The record names every session that wrote the change, the reviewing
-session, and the digest of the review text. Use `--verdict changes-required` for a review that found
-something that must be fixed. The newest record for a head decides, so a later record replaces an
-earlier one. The comment must start with the record. The merge command refuses a comment that names
-`Mandem-Review:` and holds a `verdict:` line but does not start with the marker line, and it names the
-commit. An ordinary mention of the marker, with no `verdict:` line, is harmless. A record that records
-the repository under another spelling still counts when it asks for changes, and never counts as clean.
+Repeat `--author-session` for every session that wrote or revised the change. Use `--verdict
+changes-required` for a review that found something that must be fixed. The command refuses a
+reviewer who is also an author (ignoring case), an empty author list, a missing or empty review file,
+and a head that is not the pull request's current head. It first posts the review text as a pull
+request comment that names the head, the reviewer, the authors and the SHA-256 of the text. Then it
+posts the status, which links to that comment. A status is `success` for a clean review and `failure`
+for changes-required. If the comment fails, no status is posted. If the status fails, the comment
+stays and the command says so; run it again.
 
-The record holds only the digest. The orchestrating agent posts the exact review text, the file that
-was digested, as a comment on the pull request, so a reader can hash it and compare.
+A later verdict on the same head replaces the earlier one, because the newest status decides. A new
+commit makes a new head with no status, so it needs a new review. The orchestrating agent also adds a
+short note to the native issue with `git issue comment`, naming the verdict, the head and the comment
+link. No code reads that note.
 
-Merge through `bun run pr:merge:reviewed -- --issue <uuid> --repository <owner/name>
---pull-request <number> --head <full-sha>`. The command refuses when the repository is not the one
-that origin names, when the issue ref is not pushed, when no record shows a clean review of that
-exact head, when the newest record asks for changes, when the record lists the reviewer as an author,
-and when the pull request head has moved. GitHub also refuses the merge until `repository-quality`
-passes on that head. A new commit makes a new head, which needs a new review.
+Merge through `bun run pr:merge:reviewed -- --repository <owner/name> --pull-request <number> --head
+<full-sha>`. The command checks that the pull request is open, targets `main` and is still at that
+head. It reads the newest `independent-review` status on that head and merges only when it is
+`success`, using GitHub's `--match-head-commit`. A missing, pending, error, failed or unreadable status
+refuses, and the message says what to do next. GitHub also refuses the merge until
+`repository-quality` passes on that head.
 
-The command must be sure that no record asks for changes to this head anywhere. So it also refuses in
-these cases, and each refusal names the ref or commit that made it unsure:
-
-- An issue ref on origin is missing from this checkout, or this checkout's copy does not contain
-  origin's commit. Run `git issue merge origin` and try again.
-- The issue ref of the work is not at the same commit on origin. Run `git issue merge origin`, then
-  `git push origin refs/issues/<uuid>` if this checkout is ahead.
-- Any other native issue whose newest record for this head asks for changes. The command reads other
-  issues at origin's commit, so an unpushed record there neither blocks nor clears anything, and it does
-  not compare the time of records across issues. Clear it by recording and pushing a clean review of
-  that head in that issue, or by fixing the change and getting a review of the new head.
-- Records of one issue that Git cannot order. Merge the refs, then record the verdict again.
-- A malformed record, in any issue, that names this head in any form, names no full 40-character head,
-  or names this head and another. A malformed record that names only a different full 40-character head
-  is skipped. A malformed record blocks only the head it names. Read the commit. Then fix the change and
-  get a review of the new head, so that the old head never merges. Never rewrite issue history.
-
-The merge command trusts the session names in the record and cannot check who wrote the change.
-The orchestrating agent is responsible for naming every author session accurately.
+The status records who reviewed, but the merge command cannot check it. It reads only the status.
+`review:record` refuses a reviewer who is an author, but anyone with write access can also post the
+status directly. The orchestrating agent is responsible for naming every author session accurately and
+for posting the status only through `review:record`. Making `independent-review` a required check in
+the ruleset is a separate operator decision.
 
 During implementation, keep `Progress`, `Surprises & Discoveries`, `Decision Log`, and
 `Outcomes & Retrospective` current. Continue through approved milestones without asking the

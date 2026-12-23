@@ -1,63 +1,38 @@
-/** @fileoverview Merges one pull request only at the exact head that an independent session reviewed clean. */
-import { ReviewEvidenceError } from "../src/modules/architecture-standard/domain/review-evidence";
-import type { GitClient } from "./check-approval";
-import { ReviewDeniedError, assertCleanReview, reviewRequest, type CleanReview, type ReviewRequest } from "./check-review";
+/** @fileoverview Merges one pull request only at the exact head whose newest independent-review status is success. */
+import { decideMerge } from "../src/modules/architecture-standard/domain/independent-review";
+import {
+  ReviewCommandError,
+  assertPullRequestNumber,
+  assertRepository,
+  failure,
+  ghCommand,
+  readPullRequest,
+  readStatuses,
+  type GhClient,
+} from "./independent-review-github";
 
-export interface PullRequestClient {
-  run(arguments_: readonly string[]): Promise<{ readonly exitCode: number; readonly output: string }>;
+export interface MergeTarget {
+  readonly repository: string;
+  readonly pullRequest: number;
+  readonly head: string;
 }
 
-export class MergeTargetError extends Error {}
-
-export async function mergeReviewedPullRequest(
-  request: ReviewRequest,
-  gh: PullRequestClient,
-  requireReview: () => Promise<CleanReview>,
-): Promise<void> {
-  await requireReview();
-  const target = request.target;
-  const current = await gh.run([
-    "pr",
-    "view",
-    String(target.pull_request),
-    "--repo",
-    target.repository,
-    "--json",
-    "headRefOid",
-    "--jq",
-    ".headRefOid",
-  ]);
-  if (current.exitCode !== 0) throw new Error(`pull-request read failed: ${current.output.trim()}`);
-  if (current.output.trim() !== target.head_sha) throw new MergeTargetError("pull-request head changed after review");
-  const merged = await gh.run([
-    "pr",
-    "merge",
-    String(target.pull_request),
-    "--repo",
-    target.repository,
-    "--merge",
-    "--match-head-commit",
-    target.head_sha,
-  ]);
-  if (merged.exitCode !== 0) throw new Error(`pull-request merge failed: ${merged.output.trim()}`);
+/** Reads the pull request and the newest review status, then merges with GitHub's atomic head match. */
+export async function mergeReviewedPullRequest(target: MergeTarget, gh: GhClient): Promise<void> {
+  assertRepository(target.repository);
+  assertPullRequestNumber(target.pullRequest);
+  if (!/^[0-9a-f]{40}$/u.test(target.head)) throw new ReviewCommandError("--head must be a full 40-character lowercase commit", 1);
+  const facts = await readPullRequest(gh, target.repository, target.pullRequest);
+  const statuses = await readStatuses(gh, target.repository, target.head);
+  const decision = decideMerge(facts, target.head, statuses);
+  if (!decision.allowed) throw new ReviewCommandError(`not merged: ${decision.reason}`, 1);
+  const merged = await gh.run(["pr", "merge", String(target.pullRequest), "--repo", target.repository, "--merge", "--match-head-commit", target.head]);
+  if (merged.exitCode !== 0) throw new ReviewCommandError(`pull-request merge failed: ${failure(merged)}`, 2);
 }
 
-const commandClient = (command: "git" | "gh"): GitClient & PullRequestClient => ({
-  async run(arguments_) {
-    const child = Bun.spawn([command, ...arguments_], { cwd: process.cwd(), stdout: "pipe", stderr: "pipe" });
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    return { exitCode, output: `${stdout}${stderr}` };
-  },
-});
-
-function argument(name: string): string {
-  const index = Bun.argv.indexOf(name);
-  const value = index < 0 ? undefined : Bun.argv[index + 1];
-  if (!value) throw new Error(`missing ${name}`);
+function argument(arguments_: readonly string[], name: string): string {
+  const value = arguments_[arguments_.indexOf(name) + 1];
+  if (!value) throw new ReviewCommandError(`missing ${name}`, 1);
   return value;
 }
 
@@ -65,20 +40,15 @@ if (import.meta.main) {
   try {
     const arguments_ = Bun.argv.slice(2);
     const flags = arguments_.filter((_, index) => index % 2 === 0);
-    const expected = ["--issue", "--repository", "--pull-request", "--head"];
-    if (arguments_.length !== 8 || new Set(flags).size !== 4 || flags.some((flag) => !expected.includes(flag))) {
-      throw new MergeTargetError("merge command has missing, duplicate, or unknown flags");
+    const expected = ["--repository", "--pull-request", "--head"];
+    if (arguments_.length !== 6 || new Set(flags).size !== 3 || flags.some((flag) => !expected.includes(flag))) {
+      throw new ReviewCommandError("merge command has missing, duplicate, or unknown flags", 1);
     }
-    const request = reviewRequest(argument("--issue"), {
-      repository: argument("--repository"),
-      pull_request: Number(argument("--pull-request")),
-      head_sha: argument("--head"),
-    });
-    const git = commandClient("git");
-    await mergeReviewedPullRequest(request, commandClient("gh"), () => assertCleanReview(request, git));
-    console.log(`Pull request ${request.target.pull_request} merged at ${request.target.head_sha}.`);
+    const target = { repository: argument(arguments_, "--repository"), pullRequest: Number(argument(arguments_, "--pull-request")), head: argument(arguments_, "--head") };
+    await mergeReviewedPullRequest(target, ghCommand);
+    console.log(`Pull request ${target.pullRequest} merged at ${target.head}.`);
   } catch (error: unknown) {
     console.error(`reviewed merge failed: ${error instanceof Error ? error.message : "unexpected error"}`);
-    process.exitCode = error instanceof ReviewDeniedError || error instanceof ReviewEvidenceError || error instanceof MergeTargetError ? 1 : 2;
+    process.exitCode = error instanceof ReviewCommandError ? error.exitCode : 2;
   }
 }

@@ -25,13 +25,10 @@ issue. The command validates the plan, ruleset, implementation commit, clean tra
 local/remote issue-ref match before its first GitHub write.
 
 A pull request merges after a fresh session that did not write it reviews its exact head and finds
-nothing that must be fixed. Record that verdict in the native issue with `bun run review:record`,
-push the issue ref, and run `bun run pr:merge:reviewed -- --issue <uuid> --repository <owner/name>
---pull-request <number> --head <full-sha>`. The repository must be the one that `git remote get-url
-origin` names. The command refuses a missing or unpushed record and a record that asks for changes. It
-refuses a reviewer listed as an author and a pull request head that differs from the reviewed head. It
-also refuses when any other native issue's newest record for this head asks for changes, when an issue
-ref on origin is missing or behind in this checkout (run `git issue merge origin`), and when a
-malformed record names this head or names no full head. It reads other issues at origin's commit. It then asks GitHub to merge only if the head still matches.
-GitHub also requires `repository-quality` to pass. The operator does not approve individual merges.
-`.agents/OPERATING.md` has the full rule, including how to clear each refusal.
+nothing that must be fixed. Record that verdict with `bun run review:record`, which posts the review
+text as a pull request comment and an `independent-review` commit status on the head. Then run `bun
+run pr:merge:reviewed -- --repository <owner/name> --pull-request <number> --head <full-sha>`. The
+command refuses unless the pull request is open, targets `main` and is at that head, and the newest
+`independent-review` status on the head is `success`. It then asks GitHub to merge only if the head
+still matches. GitHub also requires `repository-quality` to pass. The operator does not approve
+individual merges. `.agents/OPERATING.md` has the full rule.

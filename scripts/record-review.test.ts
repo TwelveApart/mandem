@@ -1,80 +1,117 @@
-/** @fileoverview Tests the command that prints a canonical independent-review record. */
-import { execFileSync, spawnSync } from "node:child_process";
+/** @fileoverview Tests posting the independent-review comment and status for one exact head. */
+import { spawnSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { parseReviewEvidence } from "../src/modules/architecture-standard/domain/review-evidence";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { sha256 } from "./check-approval";
-import { reviewEvidenceFromArguments } from "./record-review";
+import { fakeGithub } from "./fake-github";
+import { recordReview, reviewFromArguments } from "./record-review";
 
-const issueId = "745eda80-1e74-4866-bc95-2f2983b31025";
+const head = "a".repeat(40);
+let directory: string;
+let reviewFile: string;
 
-async function withReview<T>(run: (path: string) => Promise<T>): Promise<T> {
-  const directory = await mkdtemp(join(tmpdir(), "mandem-review-"));
-  try {
-    const path = join(directory, "review.md");
-    await writeFile(path, "No findings.\n");
-    return await run(path);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-}
+beforeEach(async () => {
+  directory = await mkdtemp(join(tmpdir(), "mandem-review-"));
+  reviewFile = join(directory, "review.md");
+  await writeFile(reviewFile, "No findings.\n");
+});
+afterEach(async () => {
+  await rm(directory, { recursive: true, force: true });
+});
 
-const base = (path: string): readonly string[] => [
-  "--issue", issueId,
-  "--repository", "TwelveApart/mandem",
-  "--pull-request", "65",
-  "--head", "a".repeat(40),
-  "--verdict", "clean",
-  "--author-session", "builder-64",
-  "--author-session", "builder-64-fix",
-  "--reviewer-session", "reviewer-65",
-  "--review-file", path,
-];
+const flags = (overrides: Record<string, string> = {}): string[] => {
+  const base: Record<string, string> = {
+    "--repository": "TwelveApart/mandem",
+    "--pull-request": "65",
+    "--head": head,
+    "--verdict": "clean",
+    "--reviewer-session": "reviewer-65",
+    "--review-file": reviewFile,
+    ...overrides,
+  };
+  return [...Object.entries(base).flat(), "--author-session", "builder-64", "--author-session", "builder-64-fix"];
+};
+
+const posted = (github: ReturnType<typeof fakeGithub>, kind: "comments" | "statuses"): readonly { readonly input: unknown }[] =>
+  github.calls
+    .filter((call) => call.arguments_[0] === "api" && (call.arguments_[1] ?? "").includes(kind === "comments" ? "/comments" : "/statuses/"))
+    .map((call) => ({ input: JSON.parse(call.input ?? "null") as unknown }));
 
 describe("record review", () => {
-  it("builds the record from the review file digest and sorts the author sessions", async () => {
-    await withReview(async (path) => {
-      const evidence = await reviewEvidenceFromArguments([...base(path), "--reviewer-model", "claude-opus-5-6"], "2026-12-23T20:00:00Z");
-      expect(evidence).toMatchObject({
-        verdict: "clean",
-        authorSessions: ["builder-64", "builder-64-fix"],
-        reviewerSession: "reviewer-65",
-        reviewerModel: "claude-opus-5-6",
-        reviewSha256: sha256("No findings.\n"),
-      });
+  it("posts the comment first, then a success status that links to it", async () => {
+    const github = fakeGithub(head);
+    const request = await reviewFromArguments(flags());
+    const result = await recordReview(request, github.client);
+    const order = github.calls.filter((call) => call.arguments_[0] === "api").map((call) => (call.arguments_[1] ?? "").includes("/comments") ? "comment" : "status");
+    expect(order).toEqual(["comment", "status"]);
+    expect(result.commentUrl).toBe("https://github.com/TwelveApart/mandem/pull/65#issuecomment-9001");
+    const [comment] = posted(github, "comments");
+    const [status] = posted(github, "statuses");
+    expect(comment?.input).toMatchObject({ body: expect.stringContaining(sha256("No findings.\n")) });
+    expect(status?.input).toEqual({
+      state: "success",
+      context: "independent-review",
+      description: "Independent review: no must-fix findings",
+      target_url: "https://github.com/TwelveApart/mandem/pull/65#issuecomment-9001",
     });
+    expect(github.calls.find((call) => (call.arguments_[1] ?? "").includes("/statuses/"))?.arguments_[1]).toBe(`repos/TwelveApart/mandem/statuses/${head}`);
   });
 
-  it("prints a record that parses, and exits 1 when the reviewer is an author or the repository is not origin's", async () => {
-    await withReview(async (path) => {
-      const script = join(process.cwd(), "scripts", "record-review.ts");
-      const checkout = await mkdtemp(join(tmpdir(), "mandem-review-origin-"));
-      execFileSync("git", ["init", "-q", checkout]);
-      execFileSync("git", ["remote", "add", "origin", "https://github.com/TwelveApart/mandem.git"], { cwd: checkout });
-      const wrongName = base(path).map((value) => (value === "TwelveApart/mandem" ? "BrandonJF/mandem" : value));
-      const renamed = spawnSync("bun", [script, ...wrongName], { cwd: checkout, encoding: "utf8" });
-      expect(renamed.status).toBe(1);
-      expect(renamed.stdout).toBe("");
-      expect(renamed.stderr).toContain("origin");
-      const printed = spawnSync("bun", [script, ...base(path)], { cwd: checkout, encoding: "utf8" });
-      expect(printed.status).toBe(0);
-      expect(parseReviewEvidence(printed.stdout).reviewerSession).toBe("reviewer-65");
-
-      const arguments_ = base(path).map((value) => (value === "reviewer-65" ? "builder-64" : value));
-      const refused = spawnSync("bun", [script, ...arguments_], { cwd: checkout, encoding: "utf8" });
-      await rm(checkout, { recursive: true, force: true });
-      expect(refused.status).toBe(1);
-      expect(refused.stdout).toBe("");
-      expect(refused.stderr).toContain("did not write");
-    });
+  it("posts a failure status for changes-required", async () => {
+    const github = fakeGithub(head);
+    await recordReview(await reviewFromArguments(flags({ "--verdict": "changes-required" })), github.client);
+    expect(posted(github, "statuses")[0]?.input).toMatchObject({ state: "failure" });
   });
 
-  it("rejects missing and unknown flags", async () => {
-    await withReview(async (path) => {
-      await expect(reviewEvidenceFromArguments(base(path).slice(2), "2026-12-23T20:00:00Z")).rejects.toThrow(/--issue/);
-      await expect(reviewEvidenceFromArguments([...base(path), "--approve", "yes"], "2026-12-23T20:00:00Z")).rejects.toThrow(/unknown flag/);
-    });
+  it("refuses a reviewer who is an author, ignoring case, before any GitHub call", async () => {
+    const github = fakeGithub(head);
+    const request = await reviewFromArguments(flags({ "--reviewer-session": "Builder-64" }));
+    await expect(recordReview(request, github.client)).rejects.toThrow(/did not write/u);
+    expect(github.calls).toEqual([]);
+  });
+
+  it("refuses an empty author list, a missing review file and an empty review file", async () => {
+    const none = await reviewFromArguments(flags().slice(0, 12));
+    await expect(recordReview(none, fakeGithub(head).client)).rejects.toThrow(/author/u);
+    await expect(reviewFromArguments(flags({ "--review-file": join(directory, "missing.md") }))).rejects.toThrow(/cannot read the review file/u);
+    await writeFile(reviewFile, " \n");
+    await expect(recordReview(await reviewFromArguments(flags()), fakeGithub(head).client)).rejects.toThrow(/review text is empty/u);
+  });
+
+  it("refuses a head that is not the pull request's current head, and posts nothing", async () => {
+    const github = fakeGithub(head);
+    github.pullRequest.headRefOid = "b".repeat(40);
+    await expect(recordReview(await reviewFromArguments(flags()), github.client)).rejects.toThrow(/not the current head/u);
+    expect(posted(github, "comments")).toEqual([]);
+    expect(posted(github, "statuses")).toEqual([]);
+  });
+
+  it("posts no status when the comment fails", async () => {
+    const github = fakeGithub(head);
+    github.failures.comment = "HTTP 403: Resource not accessible";
+    await expect(recordReview(await reviewFromArguments(flags()), github.client)).rejects.toThrow(/no status was posted/iu);
+    expect(posted(github, "statuses")).toEqual([]);
+  });
+
+  it("names the posted comment when the status fails, and says nothing is recorded", async () => {
+    const github = fakeGithub(head);
+    github.failures.status = "HTTP 422: Validation Failed";
+    await expect(recordReview(await reviewFromArguments(flags()), github.client)).rejects.toThrow(/issuecomment-9001.*no verdict is recorded/iu);
+  });
+
+  it("refuses review text too long for a comment", async () => {
+    await writeFile(reviewFile, "x".repeat(70000));
+    const github = fakeGithub(head);
+    await expect(recordReview(await reviewFromArguments(flags()), github.client)).rejects.toThrow(/too long/u);
+    expect(github.calls.filter((call) => call.arguments_[0] === "api")).toEqual([]);
+  });
+
+  it("rejects unknown flags", async () => {
+    await expect(reviewFromArguments([...flags(), "--approve", "yes"])).rejects.toThrow(/unknown flag/u);
+    const run = spawnSync("bun", [join(process.cwd(), "scripts", "record-review.ts"), ...flags({ "--reviewer-session": "builder-64" })], { encoding: "utf8" });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("did not write");
   });
 });

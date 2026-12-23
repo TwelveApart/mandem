@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 
 // `merge-pr` is kept so that operator approvals recorded before 2026-12-23 still parse. New merges rely on
-// review evidence (see review-evidence.ts) and no command accepts a new `merge-pr` approval.
+// the independent-review commit status (see independent-review.ts) and no command accepts a new `merge-pr` approval.
 export type ApprovalAction = "execute-plan" | "apply-ruleset" | "merge-pr" | "set-issue-graph" | "sync-issue-projection";
 export type ApprovalDecision = "approved" | "denied";
 

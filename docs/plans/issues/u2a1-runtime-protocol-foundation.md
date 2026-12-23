@@ -479,8 +479,7 @@ implementation result.
 After local verification, commit only U2A1 files, push the feature branch, and open a pull request
 against `main`. The orchestrator watches checks and feedback. Before merge it states the repository,
 pull-request number, and exact head commit, has a fresh session that did not write the change review
-that head, records a clean verdict in the native issue with `bun run review:record`, and runs
-`bun run pr:merge:reviewed`. Verify `origin/main` contains
+that head, records a clean verdict with `bun run review:record`, and runs `bun run pr:merge:reviewed`. Verify `origin/main` contains
 the merge commit and that U2A2 can import every public handoff through `@/modules/runtime`.
 
 ## Validation and Acceptance
