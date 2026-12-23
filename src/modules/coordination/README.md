@@ -80,6 +80,12 @@ configuration owns its database: it takes an exclusive lock on `DATABASE.owner` 
 database, settles anything or binds a port, so a second launching service on the same database, on any
 port, exits before it changes anything. The operating system frees the lock if the process dies.
 
+**Every service that starts agents must have a launch configuration.** The configuration is what takes the
+lock, so a service without one cannot start agents with `mandem launch` (`POST /launches` answers 503), and
+nobody can start a launching service without the lock. Do not start agents for a database through any other
+path. The older pane launch (`POST /panes/launch`) runs a command in a pane without a launch row, so the lock and
+the rules below do not cover it.
+
 The file holds named profiles. A request picks one by name and never carries a command, so one
 service can start Claude and Codex builders and keeps one set of reservations.
 

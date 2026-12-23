@@ -255,7 +255,38 @@ Nothing was started, stopped or changed. The one real server was untouched.
      database, backups and versions and says where they are. `--delete-data` removes them and names each
      path first.
    - Not Linux: every `service` command stops with a clear message. See macOS below.
-8. **Overlap with #63, kept small.** Part 4 builds the generated unit, install from a built folder,
+8. **Launches, profiles and the database lock across a restart.** Part 3 gave a launching service three
+   things that the unit and the installer must keep true: a lock, profiles, and start deadlines.
+   - *The lock.* A service takes `DATABASE.owner` when it has a launch configuration, so every service that
+     starts agents must have one. The unit of a launching service always passes `--launch-config`.
+     `install` takes `--launch-config FILE`, validates it with the service's own loader, copies it to
+     `$XDG_CONFIG_HOME/mandem/consumers/NAME/launch.json`, and prints each profile's name and kind. An
+     unreadable or invalid file stops the install. `--no-launch` installs a service that never starts agents:
+     `POST /launches` answers 503 and it takes no lock. `install` also reads the other `mandem-*.service`
+     units and refuses a database that another unit already names. Systemd restarts are safe because the
+     lock dies with the old process; a new process that cannot get it exits at once and systemd retries.
+     The older pane launch (`POST /panes/launch`) is not a launch row and is not covered by the lock. The
+     README says so, and a consumer that needs the guarantee uses `mandem launch`.
+   - *Profiles.* The file is read when the service starts, so a bad profile fails the start and the
+     journal says why, not the first launch. A change takes effect at the next restart. `update` validates
+     the file again before it restarts anything and backs the file up with the database.
+   - *Deadlines.* A restart settles `reserved` and `starting` rows to `uncertain` and keeps each row's
+     stored deadline, so a restart never shortens the wait before a release. `update`, `rollback`, `remove`
+     and a plain restart refuse while any launch is `reserved` or `starting`: the caller waiting on it would
+     lose its answer, and the row would turn `uncertain`. They print the rows and deadlines, and `--force`
+     overrides. They also print `uncertain` launches and when each can be released.
+   - *Herdr away.* `recover` and `release` read Herdr. When it is unreachable they fail and say so; an
+     unreachable Herdr is never read as an empty pane. After Herdr itself restarts, the panes of
+     `confirmed` launches are gone. `mandem service status` lists confirmed launches whose pane is empty,
+     so the operator can release them. Nothing releases a launch by itself.
+   - *Backups and launches.* A database restored from a backup does not know the launches made after the
+     backup, and the live-agent checks only catch a launch into an occupied pane, not a second pane for the
+     same task. So `rollback` and the restore commands first print the launches in the current database that
+     the backup lacks, and say to check Herdr for those agents before starting the unit.
+   - *Health.* A launching service adds `launches: {starting, uncertain, earliestRelease}` to `/health`.
+     `ok` does not change: an uncertain launch needs a person, but it is not a fault. `mandem service
+     status` prints it.
+9. **Overlap with #63, kept small.** Part 4 builds the generated unit, install from a built folder,
    update with backup, rollback, remove, and the health states. #63 keeps release binaries and hash
    verification of downloads, `mandem doctor` beyond the checks above, `hc` and other Herdr command
    sets, the consumer's version pin, and the clean-machine acceptance test. Part 4 leaves a note on #63
@@ -282,6 +313,13 @@ macOS prints that it is not supported, and `mandem serve` still runs by hand the
 - Labels: two services with different names on one fake server launch `engineer` with `fresh: true` and
   neither closes the other's pane; an unnamed service ignores `mandem[x]:` labels and a named one ignores
   `mandem:` labels; the existing label tests pass unchanged for the unnamed service.
+- Launching across a restart, with the real service as a process and the fake `herdr` program from part 3:
+  a restart keeps the stored deadline, so `release` is still refused; `update` refuses while a launch is
+  `starting` and `--force` overrides; the new process gets the lock after the old one is killed, and a
+  second unit on the same database is refused by `install` and, if it is started by hand, by the lock;
+  `recover` and `release` fail while the fake `herdr` is down, and do not treat that as an empty pane;
+  `install` stops on an invalid launch file, prints profile names, and `--no-launch` takes no lock and
+  answers 503 on `POST /launches`; a restore prints the launches the backup lacks.
 - Unit and installer: the unit text has an absolute `ExecStart`, `127.0.0.1` only, the consumer's port and
   database; a plan run writes nothing; `--apply` writes the files and calls a fake `systemctl` in the
   right order; a second `install` changes nothing; `update` backs up before it moves `current` and moves
@@ -312,14 +350,21 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
    agent to be prompted and the message to stay until acknowledged.
 10. Have the operator log out and in, or reboot at a convenient time. Expect the unit `active` and health
     `ok: true` without anyone starting anything.
-11. Rehearse an update: build again, run `service update --apply`. Expect a backup file, a new version
+11. Rehearse an update: build again, run `service update --apply` (step 13 first). Expect a backup file, a new version
     folder, `current` moved, and `ok: true`. Run `service rollback` once and expect the old version back.
-12. Hand the consumer its URL and name: `MANDEM_COORD_URL`, and `mandem[NAME]:` for labels.
+12. Rehearse a launch on a pane the coordinating session creates for the purpose, in a scratch worktree,
+    never on a pane that holds a working agent: `mandem launch` with a harmless profile. Expect `confirmed`,
+    the agent named like the session, and `mandem launches` showing the row. Then close the pane and run
+    `mandem launch release`; expect it to be refused until the deadline has passed, then to succeed.
+13. Before every update, run `mandem launches`. Expect no `reserved` or `starting` row; if there is one, wait,
+    or have the operator decide on `--force`.
+14. Hand the consumer its URL and name: `MANDEM_COORD_URL`, and `mandem[NAME]:` for labels.
 
 - [ ] Fake Herdr down and up, then the failing tests for rules 1 to 4.
 - [ ] Rules 1 to 4: no environment, connection state and probe, pending wakes, honest health.
 - [ ] Failing tests for rules 5 and 6, then the consumer name, port, database and label owner.
 - [ ] Failing tests for rule 7, then the unit generator, installer, update, rollback and remove.
+- [ ] Failing tests for rule 8, then the launch-file install, the restart guards and the health fields.
 - [ ] README, a note on #63 with the split, plan update.
 
 ## Surprises and decisions log
@@ -329,9 +374,10 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
 
 ## Current result
 
-Parts 1 and 2 are merged (#65, #73). Part 3 is in review as #76 (branch `feat/safe-launch-64`). Part 4 has
-its rules written above and is on branch `feat/background-service-64`, cut from the part 3 branch; its pull
-request waits until #76 merges. No part 4 code exists yet.
+Parts 1 and 2 are merged (#65, #73). Part 3 is in review as #76 at b765c9d (branch `feat/safe-launch-64`).
+Part 4 has its rules written above, including how it keeps the part 3 lock, profiles and start deadlines
+true across a restart. It is on branch `feat/background-service-64`, which has been brought up to date with
+the part 3 branch; its pull request waits until #76 merges. No part 4 code exists yet.
 
 Next step: build the fake Herdr's down and up modes and write the failing tests for rules 1 to 4. Open no
 pull request until #76 has merged.
