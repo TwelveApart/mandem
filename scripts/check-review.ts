@@ -65,6 +65,42 @@ export async function assertOriginRepository(git: GitClient, repository: string)
   }
 }
 
+function ancestry(git: GitClient): (ancestor: string, descendant: string) => Promise<boolean> {
+  return async (ancestor, descendant) => {
+    const result = await git.run(["merge-base", "--is-ancestor", ancestor, descendant]);
+    if (result.exitCode === 0) return true;
+    if (result.exitCode === 1) return false;
+    throw new ReviewCheckError(`review ancestry check failed: ${result.output.trim()}`);
+  };
+}
+
+/**
+ * Requires every issue ref on origin to be present locally and to contain origin's commit. A normal clone
+ * does not fetch these refs, and the scan below reads only local refs. When the command cannot be sure
+ * that no changes-required record exists, it refuses and names the ref and commit that made it unsure.
+ */
+async function assertIssueRefsMatchOrigin(git: GitClient, isAncestor: (ancestor: string, descendant: string) => Promise<boolean>): Promise<void> {
+  const listing = output(await git.run(["ls-remote", "origin", "refs/issues/*"]), "origin issue refs");
+  for (const line of listing.split("\n").filter(Boolean)) {
+    const [remoteCommit, reference] = line.split(/\s+/u);
+    if (!remoteCommit || !reference) throw new ReviewCheckError(`origin issue ref line is not readable: ${line}`);
+    const local = await git.run(["rev-parse", "--verify", "--quiet", reference]);
+    if (local.exitCode !== 0 || local.output.trim() === "") {
+      throw new ReviewDeniedError(`${reference} is on origin but not in this checkout; run git issue merge origin and try again`);
+    }
+    let contained: boolean;
+    try {
+      contained = await isAncestor(remoteCommit, local.output.trim());
+    } catch (error: unknown) {
+      if (!(error instanceof ReviewCheckError)) throw error;
+      contained = false;
+    }
+    if (!contained) {
+      throw new ReviewDeniedError(`origin's commit ${remoteCommit} of ${reference} is not in this checkout's copy; run git issue merge origin and try again`);
+    }
+  }
+}
+
 /**
  * Requires a pushed native issue ref whose newest review record for the exact head is clean. The record
  * format rejects a reviewer who is listed as an author, so a clean result also means the reviewer
@@ -78,12 +114,7 @@ export async function assertCleanReview(request: ReviewRequest, git: GitClient):
   const remoteLine = output(await git.run(["ls-remote", "origin", reference]), "remote native issue ref");
   if (remoteLine.split(/\s+/u)[0] !== localHead) throw new ReviewDeniedError("local and remote native issue refs differ");
 
-  const isAncestor = async (ancestor: string, descendant: string): Promise<boolean> => {
-    const result = await git.run(["merge-base", "--is-ancestor", ancestor, descendant]);
-    if (result.exitCode === 0) return true;
-    if (result.exitCode === 1) return false;
-    throw new ReviewCheckError(`review ancestry check failed: ${result.output.trim()}`);
-  };
+  const isAncestor = ancestry(git);
   const denyEvidenceError = async <T>(work: Promise<T>): Promise<T> => {
     try {
       return await work;
@@ -92,6 +123,8 @@ export async function assertCleanReview(request: ReviewRequest, git: GitClient):
       throw error;
     }
   };
+
+  await assertIssueRefsMatchOrigin(git, isAncestor);
 
   const own = await readCommits(git, [reference], "native issue history");
   const selected = await denyEvidenceError(selectReviewEvidence(own, request, isAncestor));

@@ -37,6 +37,8 @@ function client(fixture: Fixture = {}): GitClient {
     async run(arguments_) {
       const command = arguments_.join(" ");
       if (command === "remote get-url origin") return { exitCode: 0, output: `${fixture.origin ?? "git@github.com:TwelveApart/mandem.git"}\n` };
+      if (command === "ls-remote origin refs/issues/*") return { exitCode: 0, output: `${fixture.remote ?? issueCommit}\trefs/issues/${issueId}\n` };
+      if (command === `rev-parse --verify --quiet refs/issues/${issueId}`) return { exitCode: 0, output: `${issueCommit}\n` };
       if (command === `rev-parse refs/issues/${issueId}`) return { exitCode: 0, output: `${issueCommit}\n` };
       if (command === `ls-remote origin refs/issues/${issueId}`) {
         return { exitCode: 0, output: `${fixture.remote ?? issueCommit}\trefs/issues/${issueId}\n` };

@@ -173,8 +173,10 @@ named as `git remote get-url origin` names it:
 Then it pushes that issue ref. The record names every session that wrote the change, the reviewing
 session, and the digest of the review text. Use `--verdict changes-required` for a review that found
 something that must be fixed. The newest record for a head decides, so a later record replaces an
-earlier one. The comment must start with the record: Git rejects a comment that has the marker on any
-later line as malformed, and a malformed record blocks its issue.
+earlier one. The comment must start with the record. The merge command refuses a comment that names
+`Mandem-Review:` and holds a `verdict:` line but does not start with the marker line, and it names the
+commit. An ordinary mention of the marker, with no `verdict:` line, is harmless. A record that records
+the repository under another spelling still counts when it asks for changes, and never counts as clean.
 
 The record holds only the digest. The orchestrating agent posts the exact review text, the file that
 was digested, as a comment on the pull request, so a reader can hash it and compare.
@@ -183,14 +185,20 @@ Merge through `bun run pr:merge:reviewed -- --issue <uuid> --repository <owner/n
 --pull-request <number> --head <full-sha>`. The command refuses when the repository is not the one
 that origin names, when the issue ref is not pushed, when no record shows a clean review of that
 exact head, when the newest record asks for changes, when the record lists the reviewer as an author,
-and when the pull request head has moved. It also refuses when a newer record in another native issue
-asks for changes to the same head. GitHub also refuses the merge until `repository-quality` passes on
-that head. A new commit makes a new head, which needs a new review.
+and when the pull request head has moved. GitHub also refuses the merge until `repository-quality`
+passes on that head. A new commit makes a new head, which needs a new review.
 
-If a malformed record blocks an issue, read that commit first. If it was a mistaken record, create a
-new native issue for the work, record the review there, and merge with that issue's ID; the scan
-across issues skips records it cannot parse. If it was a real request for changes, fix the change and
-get a review of the new head. Never rewrite issue history.
+The command must be sure that no record asks for changes to this head anywhere. So it also refuses in
+these cases, and each refusal names the ref or commit that made it unsure:
+
+- An issue ref on origin is missing from this checkout, or this checkout's copy does not contain
+  origin's commit. Run `git issue merge origin` and try again.
+- Any other native issue whose newest record for this head asks for changes. The command does not
+  compare the time of records across issues. Clear it by recording a clean review of that head in that
+  issue, or by fixing the change and getting a review of the new head.
+- A malformed record that mentions this head, in any issue. A malformed record blocks only the head it
+  names. Read the commit. Then fix the change and get a review of the new head, so that the old head
+  never merges. Never rewrite issue history.
 
 The merge command trusts the session names in the record and cannot check who wrote the change.
 The orchestrating agent is responsible for naming every author session accurately.

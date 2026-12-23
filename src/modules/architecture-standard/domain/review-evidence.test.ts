@@ -113,7 +113,7 @@ describe("review evidence", () => {
       ),
     ).rejects.toThrow(/incomparable/);
     await expect(
-      selectReviewEvidence([{ commit: "1".repeat(40), message: "Mandem-Review: v1\nverdict: nope\n" }], evidence, never),
+      selectReviewEvidence([{ commit: "1".repeat(40), message: `Mandem-Review: v1\nverdict: nope\n${evidence.target.head_sha}\n` }], evidence, never),
     ).rejects.toThrow(/malformed review commit/);
   });
 
@@ -125,9 +125,47 @@ describe("review evidence", () => {
         selectReviewEvidence([{ commit: "1".repeat(40), message: `${heading}${blocked}` }], evidence, never),
       ).rejects.toThrow(/malformed review commit/);
     }
+    for (const mention of [
+      "We mention Mandem-Review: v1 inside a sentence.\n",
+      "- `Mandem-Review: v1` is the marker we use\n",
+      `Mandem-Review: v1 for head ${evidence.target.head_sha} is coming\n`,
+    ]) {
+      await expect(
+        selectReviewEvidence([{ commit: "1".repeat(40), message: mention }], evidence, never),
+      ).resolves.toBeUndefined();
+    }
+  });
+
+  it("treats a comment with the marker and a verdict line anywhere as an attempted record", async () => {
+    const blocked = serializeReviewEvidence({ ...evidence, verdict: "changes-required", reviewerSession: "reviewer-66" });
+    const never = async (): Promise<boolean> => true;
+    for (const message of [`Round 3: ${blocked}`, `Notes\n\n  ${blocked.replace(/\n/gu, "\n  ")}`]) {
+      await expect(
+        selectReviewEvidence([{ commit: "1".repeat(40), message }], evidence, never),
+      ).rejects.toThrow(/malformed review commit 1{40}/u);
+    }
+  });
+
+  it("ignores a malformed attempt that does not mention this head", async () => {
+    const other = serializeReviewEvidence({ ...evidence, target: { ...evidence.target, head_sha: "c".repeat(40) } });
     await expect(
-      selectReviewEvidence([{ commit: "1".repeat(40), message: "We mention Mandem-Review: v1 inside a sentence.\n" }], evidence, never),
+      selectReviewEvidence([{ commit: "1".repeat(40), message: `Heading\n${other}` }], evidence, async () => true),
     ).resolves.toBeUndefined();
+  });
+
+  it("counts a changes-required record that spells the repository differently, but not a clean one", async () => {
+    const renamed = (verdict: "clean" | "changes-required") =>
+      serializeReviewEvidence({ ...evidence, verdict, reviewerSession: "reviewer-66", target: { ...evidence.target, repository: "BrandonJF/mandem" } });
+    const order = ["1".repeat(40), "2".repeat(40)];
+    const isAncestor = async (ancestor: string, descendant: string): Promise<boolean> => order.indexOf(ancestor) <= order.indexOf(descendant);
+    const withChanges = await selectReviewEvidence(
+      [{ commit: order[0] ?? "", message: serializeReviewEvidence(evidence) }, { commit: order[1] ?? "", message: renamed("changes-required") }],
+      evidence,
+      isAncestor,
+    );
+    expect(withChanges).toMatchObject({ commit: order[1], clean: false });
+    const withClean = await selectReviewEvidence([{ commit: order[0] ?? "", message: renamed("clean") }], evidence, isAncestor);
+    expect(withClean).toBeUndefined();
   });
 
   it("repeats the repository comparison without regard to case", async () => {
@@ -173,12 +211,19 @@ describe("blocking review in any issue", () => {
     expect(found).toBeUndefined();
   });
 
-  it("ignores records it cannot parse, so a new issue can replace a mistaken record", async () => {
-    const found = await findBlockingReview(
-      [{ commit: "1".repeat(40), message: `Heading\n${blocked(otherIssue)}` }],
-      evidence.target,
-      async () => true,
-    );
-    expect(found).toBeUndefined();
+  it("refuses on a malformed record about this head in another issue, and ignores one about another head", async () => {
+    await expect(
+      findBlockingReview([{ commit: "1".repeat(40), message: `Heading\n${blocked(otherIssue)}` }], evidence.target, async () => true),
+    ).rejects.toThrow(/malformed review commit 1{40}/u);
+    const elsewhere = serializeReviewEvidence({ ...evidence, issueId: otherIssue, target: { ...evidence.target, head_sha: "d".repeat(40) } });
+    await expect(
+      findBlockingReview([{ commit: "1".repeat(40), message: `Heading\n${elsewhere}` }], evidence.target, async () => true),
+    ).resolves.toBeUndefined();
+  });
+
+  it("counts a changes-required record with another repository spelling in another issue", async () => {
+    const renamed = serializeReviewEvidence({ ...evidence, issueId: otherIssue, verdict: "changes-required", reviewerSession: "reviewer-66", target: { ...evidence.target, repository: "BrandonJF/mandem" } });
+    const found = await findBlockingReview([{ commit: "1".repeat(40), message: renamed }], evidence.target, async () => true);
+    expect(found).toMatchObject({ clean: false });
   });
 });

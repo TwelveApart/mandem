@@ -136,20 +136,40 @@ export interface SelectedReview {
   readonly clean: boolean;
 }
 
-// A comment is a record only when the marker is its first line. A marker on any later line, or a first
-// line with extra text, is a malformed record: it fails closed instead of being skipped.
-const markerOnAnyLine = /^[^A-Za-z0-9\n]*Mandem-Review:/mu;
+// A comment is a record when its first line is exactly the marker. A comment that names the marker
+// anywhere and also holds a `verdict:` line is an attempted record. An ordinary mention of the marker, with
+// no verdict line, is not a record and is harmless.
+const verdictLine = /^[^A-Za-z0-9\n]*verdict:/mu;
 
-function isReviewMessage(message: string): boolean {
-  return message.startsWith(`${marker}\n`) || markerOnAnyLine.test(message);
+type Classified = { readonly kind: "ignore" } | { readonly kind: "record" } | { readonly kind: "attempt" };
+
+function classify(message: string): Classified {
+  if (message.startsWith(`${marker}\n`)) return { kind: "record" };
+  if (message.includes("Mandem-Review:") && verdictLine.test(message)) return { kind: "attempt" };
+  return { kind: "ignore" };
 }
 
+// A record counts for this pull request and head when the number and head match and the repository is the
+// same, or when it asks for changes under any spelling of the repository. A clean record under another
+// spelling never grants a merge.
 function sameTarget(evidence: ReviewEvidence, target: ReviewTarget): boolean {
-  return (
-    evidence.target.repository.toLowerCase() === target.repository.toLowerCase() &&
-    evidence.target.pull_request === target.pull_request &&
-    evidence.target.head_sha === target.head_sha
-  );
+  if (evidence.target.pull_request !== target.pull_request || evidence.target.head_sha !== target.head_sha) return false;
+  return evidence.target.repository.toLowerCase() === target.repository.toLowerCase() || evidence.verdict === "changes-required";
+}
+
+/**
+ * Parses a review comment for the given head. Returns undefined for a comment that is not a record, or
+ * that is malformed and does not mention the head. A malformed record that mentions the head throws,
+ * because it may be a changes-required verdict that cannot be read.
+ */
+function recordFor(commit: ReviewCommit, head: string): ReviewEvidence | undefined {
+  if (classify(commit.message).kind === "ignore") return undefined;
+  try {
+    return parseReviewEvidence(commit.message);
+  } catch (error: unknown) {
+    if (!commit.message.includes(head)) return undefined;
+    throw new ReviewEvidenceError(`malformed review commit ${commit.commit}: ${error instanceof Error ? error.message : "invalid content"}`);
+  }
 }
 
 async function newest(
@@ -178,22 +198,16 @@ export async function selectReviewEvidence(
 ): Promise<SelectedReview | undefined> {
   const matching: { readonly commit: string; readonly evidence: ReviewEvidence }[] = [];
   for (const commit of commits) {
-    if (!isReviewMessage(commit.message)) continue;
-    let evidence: ReviewEvidence;
-    try {
-      evidence = parseReviewEvidence(commit.message);
-    } catch (error: unknown) {
-      throw new ReviewEvidenceError(`malformed review commit ${commit.commit}: ${error instanceof Error ? error.message : "invalid content"}`);
-    }
-    if (evidence.issueId === request.issueId && sameTarget(evidence, request.target)) matching.push({ commit: commit.commit, evidence });
+    const evidence = recordFor(commit, request.target.head_sha);
+    if (evidence && evidence.issueId === request.issueId && sameTarget(evidence, request.target)) matching.push({ commit: commit.commit, evidence });
   }
   return newest(matching, isAncestor);
 }
 
 /**
  * Looks across the records of every issue for the same repository, pull request and head. It returns the
- * first issue whose newest record for that head asks for changes. Records it cannot parse are skipped, so
- * a mistaken record in one issue can be replaced by recording the review in a new issue.
+ * first issue whose newest record for that head asks for changes. It does not compare issues with each other
+ * in time. A malformed record that mentions the head refuses the merge.
  */
 export async function findBlockingReview(
   commits: readonly ReviewCommit[],
@@ -202,14 +216,8 @@ export async function findBlockingReview(
 ): Promise<SelectedReview | undefined> {
   const byIssue = new Map<string, { readonly commit: string; readonly evidence: ReviewEvidence }[]>();
   for (const commit of commits) {
-    if (!commit.message.startsWith(`${marker}\n`)) continue;
-    let evidence: ReviewEvidence;
-    try {
-      evidence = parseReviewEvidence(commit.message);
-    } catch {
-      continue;
-    }
-    if (!sameTarget(evidence, target)) continue;
+    const evidence = recordFor(commit, target.head_sha);
+    if (!evidence || !sameTarget(evidence, target)) continue;
     byIssue.set(evidence.issueId, [...(byIssue.get(evidence.issueId) ?? []), { commit: commit.commit, evidence }]);
   }
   for (const records of byIssue.values()) {
