@@ -25,7 +25,6 @@ export interface CommitStatus {
   readonly state: string;
   readonly context: string;
   readonly createdAt: string;
-  readonly targetUrl: string | null;
 }
 
 export interface ReviewStatusRequest {
@@ -36,7 +35,7 @@ export interface ReviewStatusRequest {
 }
 
 export type MergeDecision =
-  | { readonly allowed: true; readonly statusUrl: string | null }
+  | { readonly allowed: true }
   | { readonly allowed: false; readonly reason: string };
 
 const headPattern = /^[0-9a-f]{40}$/u;
@@ -107,15 +106,20 @@ export function parseCommitStatuses(value: unknown): readonly CommitStatus[] {
     if (typeof id !== "number" || !Number.isSafeInteger(id)) throw new IndependentReviewError("status has no numeric id");
     const createdAt = text(source, "created_at", "status");
     if (Number.isNaN(Date.parse(createdAt))) throw new IndependentReviewError("status has an unreadable created_at");
-    const target = source.target_url;
     return {
       id,
       state: text(source, "state", "status"),
       context: text(source, "context", "status"),
       createdAt,
-      targetUrl: typeof target === "string" ? target : null,
     };
   });
+}
+
+/** A review counts only for a pull request that is open and targets main, so a retarget cannot reuse it. */
+export function openOnMainProblem(facts: PullRequestFacts): string | undefined {
+  if (facts.state !== "OPEN") return `the pull request is ${facts.state}, not OPEN`;
+  if (facts.baseRefName !== "main") return `the pull request targets ${facts.baseRefName}, not main`;
+  return undefined;
 }
 
 function newest(statuses: readonly CommitStatus[]): CommitStatus | undefined {
@@ -133,8 +137,8 @@ function newest(statuses: readonly CommitStatus[]): CommitStatus | undefined {
  * `independent-review` status decides, whatever order GitHub returned the list in.
  */
 export function decideMerge(facts: PullRequestFacts, head: string, statuses: readonly CommitStatus[]): MergeDecision {
-  if (facts.state !== "OPEN") return { allowed: false, reason: `the pull request is ${facts.state}, not OPEN. Nothing was merged.` };
-  if (facts.baseRefName !== "main") return { allowed: false, reason: `the pull request targets ${facts.baseRefName}, not main. Nothing was merged.` };
+  const problem = openOnMainProblem(facts);
+  if (problem) return { allowed: false, reason: `${problem}. Nothing was merged.` };
   if (facts.headRefOid !== head) {
     return { allowed: false, reason: `the pull request head changed: it is at ${facts.headRefOid}, not ${head}. A new head needs a new review. Nothing was merged.` };
   }
@@ -142,7 +146,7 @@ export function decideMerge(facts: PullRequestFacts, head: string, statuses: rea
   if (!status) {
     return { allowed: false, reason: `there is no independent-review status on ${head}. Have a fresh session review this head, then run bun run review:record.` };
   }
-  if (status.state === "success") return { allowed: true, statusUrl: status.targetUrl };
+  if (status.state === "success") return { allowed: true };
   if (status.state === "failure") {
     return { allowed: false, reason: `the newest review of ${head} asks for changes. Fix the change and get a review of the new head. If the review was wrong, a fresh reviewer can record a new verdict for this head.` };
   }

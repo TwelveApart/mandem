@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import {
   IndependentReviewError,
   assertReviewInput,
+  openOnMainProblem,
   reviewComment,
   reviewStatusFor,
   type ReviewInput,
@@ -88,6 +89,8 @@ export async function recordReview(request: ReviewRequest, gh: GhClient): Promis
     throw new ReviewCommandError(`the review is too long for a pull-request comment (${body.length} characters, at most ${maxCommentLength}). Shorten it and run the command again.`, 1);
   }
   const facts = await readPullRequest(gh, request.repository, request.pullRequest);
+  const problem = openOnMainProblem(facts);
+  if (problem) throw new ReviewCommandError(`${problem}. Review it once it is open and targets main. Nothing was posted.`, 1);
   if (facts.headRefOid !== request.head) {
     throw new ReviewCommandError(`${request.head} is not the current head of pull request ${request.pullRequest}, which is at ${facts.headRefOid}. Review the current head. Nothing was posted.`, 1);
   }

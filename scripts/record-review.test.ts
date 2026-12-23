@@ -88,6 +88,16 @@ describe("record review", () => {
     expect(posted(github, "statuses")).toEqual([]);
   });
 
+  it("refuses a closed or merged pull request and a base other than main, and posts nothing", async () => {
+    for (const change of [{ state: "CLOSED" }, { state: "MERGED" }, { baseRefName: "staging" }]) {
+      const github = fakeGithub(head);
+      Object.assign(github.pullRequest, change);
+      await expect(recordReview(await reviewFromArguments(flags()), github.client)).rejects.toThrow(/not OPEN|not main/u);
+      expect(posted(github, "comments")).toEqual([]);
+      expect(posted(github, "statuses")).toEqual([]);
+    }
+  });
+
   it("posts no status when the comment fails", async () => {
     const github = fakeGithub(head);
     github.failures.comment = "HTTP 403: Resource not accessible";

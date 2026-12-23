@@ -27,7 +27,7 @@ local/remote issue-ref match before its first GitHub write.
 A pull request merges after a fresh session that did not write it reviews its exact head and finds
 nothing that must be fixed. Record that verdict with `bun run review:record`, which posts the review
 text as a pull request comment and an `independent-review` commit status on the head. Then run `bun
-run pr:merge:reviewed -- --repository <owner/name> --pull-request <number> --head <full-sha>`. The
+run pr:merge:reviewed -- --repository TwelveApart/mandem --pull-request <number> --head <full-sha>`. The
 command refuses unless the pull request is open, targets `main` and is at that head, and the newest
 `independent-review` status on the head is `success`. It then asks GitHub to merge only if the head
 still matches. GitHub also requires `repository-quality` to pass. The operator does not approve
