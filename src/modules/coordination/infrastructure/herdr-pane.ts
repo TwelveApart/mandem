@@ -10,6 +10,15 @@ interface HerdrOptions {
   parentPaneId?: string;
   run?: (args: string[]) => unknown;
   runAsync?: (args: string[]) => Promise<unknown>;
+  /** Called once for each entry of a listing that is skipped because it cannot be read. */
+  onProblem?: (message: string) => void;
+}
+
+/** Everything Mandem reads from one Herdr server: live agents, and owned panes by label. */
+export interface HerdrServer {
+  readonly agents: LiveAgent[];
+  /** Panes labelled `mandem:LABEL`. More than one pane for a label means that label is ambiguous. */
+  readonly owned: Record<string, string[]>;
 }
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -31,48 +40,67 @@ async function runHerdrAsync(args: string[]): Promise<unknown> {
 
 export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
   wake(paneId: string, topic: string, id: string): Promise<void>;
-  readMapAsync(): Promise<Record<string, string>>;
+  readServer(): Promise<HerdrServer>;
   readActivity(): Promise<LiveAgent[]>;
 } {
   const run = options.run ?? runHerdr;
   const runAsync = options.runAsync ?? (options.run ? async (args: string[]) => options.run!(args) : runHerdrAsync);
   const prefix = "mandem:";
-  function paneMap(value: unknown): Record<string, string> {
+  const problem = options.onProblem ?? ((message: string) => console.error(`mandem: ${message}`));
+  /** Panes by owned label. A pane or label that cannot be read is skipped and reported, never fatal. */
+  function ownedPanes(value: unknown): Record<string, string[]> {
     const response = result(value);
     if (!Array.isArray(response.panes)) throw new Error("Invalid Herdr pane list");
-    const map: Record<string, string> = Object.create(null);
+    const owned: Record<string, string[]> = Object.create(null);
     for (const pane of response.panes) {
-      if (!record(pane) || typeof pane.pane_id !== "string") throw new Error("Invalid Herdr pane record");
-      if (typeof pane.label === "string" && pane.label.startsWith(prefix)) {
-        const label = pane.label.slice(prefix.length);
-        if (map[label]) throw new Error(`Duplicate Herdr pane label: ${label}`);
-        map[label] = pane.pane_id;
-      }
+      if (!record(pane) || typeof pane.pane_id !== "string") { problem("Skipped a Herdr pane record that cannot be read"); continue; }
+      if (typeof pane.label !== "string" || !pane.label.startsWith(prefix)) continue;
+      const label = pane.label.slice(prefix.length);
+      if (label.trim() === "") { problem(`Skipped Herdr pane ${pane.pane_id}: its mandem: label is blank`); continue; }
+      (owned[label] ??= []).push(pane.pane_id);
     }
-    return map;
+    return owned;
+  }
+  /** The one pane for a label. Launching and killing refuse a label that two panes share. */
+  function ownedPane(owned: Record<string, string[]>, label: string): string | undefined {
+    const panes = owned[label];
+    if (panes && panes.length > 1) throw new Error(`Duplicate Herdr pane label: ${label}`);
+    return panes?.[0];
+  }
+  function readOwned(): Record<string, string[]> {
+    return ownedPanes(run(["pane", "list"]));
   }
   function readMap(): Record<string, string> {
-    return paneMap(run(["pane", "list"]));
+    const map: Record<string, string> = Object.create(null);
+    for (const [label, panes] of Object.entries(readOwned())) if (panes.length === 1) map[label] = panes[0]!;
+    return map;
   }
   return {
     readMap,
-    async readMapAsync() {
-      return paneMap(await runAsync(["pane", "list"]));
+    async readServer() {
+      const [agentList, paneList] = await Promise.all([runAsync(["agent", "list"]), runAsync(["pane", "list"])]);
+      const response = result(agentList);
+      if (!Array.isArray(response.agents)) throw new Error("Invalid Herdr agent list");
+      const owned = ownedPanes(paneList);
+      const agents: LiveAgent[] = [];
+      for (const agent of response.agents) {
+        try {
+          if (!record(agent) || typeof agent.pane_id !== "string" || typeof agent.agent_status !== "string") throw new Error("not an agent record");
+          const label = Object.keys(owned).find(session => owned[session]!.length === 1 && owned[session]![0] === agent.pane_id);
+          agents.push(parseLiveAgent({ paneId: agent.pane_id, state: agent.agent_status, ...(label ? { name: label } : agent.name !== undefined ? { name: agent.name } : {}) }));
+        } catch (error) {
+          problem(`Skipped a Herdr agent record that cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      return { agents, owned };
     },
     async readActivity() {
-      const response = result(await runAsync(["agent", "list"]));
-      if (!Array.isArray(response.agents)) throw new Error("Invalid Herdr agent list");
-      const map = await this.readMapAsync();
-      return response.agents.map(agent => {
-        if (!record(agent) || typeof agent.pane_id !== "string" || typeof agent.agent_status !== "string") throw new Error("Invalid Herdr agent activity");
-        const label = Object.keys(map).find(session => map[session] === agent.pane_id);
-        return parseLiveAgent({ paneId: agent.pane_id, state: agent.agent_status, ...(label ? { name: label } : agent.name !== undefined ? { name: agent.name } : {}) });
-      });
+      return (await this.readServer()).agents;
     },
     async launchPane(request) {
       const parentPaneId = options.parentPaneId;
       if (!parentPaneId) throw new Error("Launching a pane needs a parent pane to split; start the service in a Herdr pane or configure one");
-      const existing = readMap()[request.label];
+      const existing = ownedPane(readOwned(), request.label);
       if (existing && !request.fresh) return existing;
       if (existing) run(["pane", "close", existing]);
       const args = ["pane", "split", parentPaneId, "--direction", "down"];
@@ -91,7 +119,7 @@ export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
       return id;
     },
     async killPane(label) {
-      const id = readMap()[label];
+      const id = ownedPane(readOwned(), label);
       if (id) run(["pane", "close", id]);
     },
     async wake(paneId, topic, id) {

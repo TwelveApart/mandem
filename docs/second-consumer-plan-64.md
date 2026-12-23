@@ -29,17 +29,28 @@ pane commands. Nothing was prompted, renamed, closed or moved.
 
 ## Decisions
 
-- **One identity rule.** A registered session is matched to a live agent by its registered pane ID
-  when it has one, and otherwise by agent name equal to the session name. Two matches are ambiguous.
-  A name that differs from the session name is an identity mismatch. The stream monitor already does
-  this. Part 2 moves the rule into one domain function that the monitor and the wake path both use.
-  This keeps #62's direction: the session registry is the single agent identity.
+- **One identity rule, in `domain/live-agents.ts`.** `matchLiveAgent` finds a registered session's agent:
+  by its registered pane when it has one, otherwise by agent name equal to the session name; two
+  matches are ambiguous. The stream monitor uses it and reports a name that differs from the session
+  as an identity mismatch. This keeps #62's direction: the session registry is the single agent identity.
+- **One wake rule, `wakeRoute`, with four cases.** (1) Registered with a pane: the agent in that pane.
+  (2) Registered without a pane: the one live agent named like the session. (3) Not registered, with
+  an owned pane: the agent in that pane. (4) Not registered, no owned pane: nobody; a live agent that
+  merely has the name is never prompted. None or two matches in cases 1 to 3 fail the wake and are
+  counted in `/health`. Entries that the case does not name cannot change the answer.
+- **A registered pane is trusted, and that is a risk.** The wake prompts whichever agent is in the
+  registered pane, even if its name is not the session's. Herdr never reuses a pane ID, so a stale ID
+  fails. But a person can start another agent in a live pane, and the wake then prompts it. The stream
+  monitor reports that as an identity mismatch; the wake does not refuse it. Refusing would make a wake
+  depend on a name that an unnamed agent does not have.
+- **A bad entry is skipped, not fatal.** A pane or agent record that cannot be read, or a blank
+  `mandem:` label, is skipped and reported (`lastHerdrProblem` in `/health`). A label that two panes
+  share is ambiguous only for that label: launching or killing it fails, a wake to a session that
+  uses it fails, and everything else works.
 - **Ownership is the label.** Mandem owns a pane only when its label starts with `mandem:`, in any
-  workspace. `kill` closes only owned panes. A duplicate owned label across workspaces is an error.
+  workspace. `kill` closes only owned panes. A duplicate owned label across workspaces is ambiguous for that label only.
 - **No dependence on the service's own pane or workspace.** The adapter takes no workspace. Its parent
   pane is optional and used only to launch a new pane. Part 4 runs the service outside a Herdr pane.
-- **Registered ID must still be live.** A wake to a stale pane ID fails and names the session. The
-  message stays in the inbox, as before.
 
 ## Part 2: any workspace
 
@@ -50,12 +61,12 @@ Change `herdr-pane.ts`, the wake path in `composition.ts`, `stream-monitor.ts` a
   an owned `mandem:` pane. Tests only; no live Herdr.
 - [x] Failing tests first: activity across workspaces; an owned label as the session name; mixed
   agent kinds; a wake to a session in another workspace by registered pane and by name; a wake that
-  refuses a missing, ambiguous or mismatched agent and names it; `kill` closes only owned panes; a
+  fails on a missing or ambiguous agent and names it; `kill` closes only owned panes; a
   duplicate owned label is an error; launch without a parent pane says why.
-- [x] Domain: `matchLiveAgent`, used by the stream monitor and the wake path.
+- [x] Domain: `matchLiveAgent` for the stream monitor and `wakeRoute` for wakes, tested directly.
 - [x] Adapter: list panes and agents on the whole server; make `workspaceId` go away; make the parent
   pane optional.
-- [x] Composition: wake through the same match; start Herdr when `HERDR_ENV=1` without needing a
+- [x] Composition: wake through `wakeRoute`; start Herdr when `HERDR_ENV=1` without needing a
   workspace variable.
 - [x] README: the Herdr section describes the identity rule and ownership.
 
@@ -78,6 +89,12 @@ copy text, names or paths from it, and call it "the second consumer" in anything
   `HERDR_ENV` requirement. `mandem health` reports a missing Herdr connection as a problem; #63 records
   that it reports `ok: true` today.
 - Each consumer gets its own port and database. Coordinate the installer parts with #63.
+- **Owner in the pane label (required before two services share one Herdr server).** A `mandem:`
+  label does not say which service owns the pane. Two services, one in each of two workspaces, that
+  both launch `engineer` with `fresh: true` close each other's pane, and `kill` would too. The label
+  needs an owner or namespace. The existing consumer's labels must keep working, so a label with no
+  owner keeps meaning "the only service on this server". Part 2 does not solve this; part 4 must, in
+  the same change that lets a second service run.
 - No live service is started or installed by a builder. The coordinating session installs it with the
   operator.
 - Detail follows after parts 2 and 3. Update this section before writing code.

@@ -65,7 +65,12 @@ function agentRecord(agent: FakeAgent): Record<string, unknown> {
  * Builds a fake Herdr over several workspaces. `plainPanes` are panes that hold no agent. Listing commands
  * accept an optional `--workspace` filter, as the real commands do, and list the whole server without it.
  */
-export function fakeHerdr(agents: readonly FakeAgent[], plainPanes: readonly { readonly paneId: string; label?: string }[] = []): FakeHerdr {
+export function fakeHerdr(
+  agents: readonly FakeAgent[],
+  plainPanes: readonly { readonly paneId: string; label?: string }[] = [],
+  /** Records that real Herdr should never send, to prove one bad entry cannot break unrelated work. */
+  malformed: { readonly panes?: readonly unknown[]; readonly agents?: readonly unknown[] } = {},
+): FakeHerdr {
   const live = [...agents];
   const plain = [...plainPanes];
   const calls: string[][] = [];
@@ -79,12 +84,12 @@ export function fakeHerdr(agents: readonly FakeAgent[], plainPanes: readonly { r
     const [group, command, target, value] = args;
     if (group === "pane" && command === "list") {
       const only = args.includes("--workspace") ? workspaceFilter(args) : undefined;
-      const panes = [...live, ...plain].filter((pane) => only === undefined || workspaceOf(pane.paneId) === only).map(paneRecord);
+      const panes = [...[...live, ...plain].filter((pane) => only === undefined || workspaceOf(pane.paneId) === only).map(paneRecord), ...(malformed.panes ?? [])];
       return { id: "cli:pane:list", result: { type: "pane_list", panes } };
     }
     if (group === "agent" && command === "list") {
       const only = args.includes("--workspace") ? workspaceFilter(args) : undefined;
-      return { id: "cli:agent:list", result: { type: "agent_list", agents: live.filter((agent) => only === undefined || workspaceOf(agent.paneId) === only).map(agentRecord) } };
+      return { id: "cli:agent:list", result: { type: "agent_list", agents: [...live.filter((agent) => only === undefined || workspaceOf(agent.paneId) === only).map(agentRecord), ...(malformed.agents ?? [])] } };
     }
     if (group === "agent" && command === "prompt") {
       const found = live.find((agent) => agent.paneId === target || agent.name === target);

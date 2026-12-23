@@ -91,8 +91,30 @@ describe("Herdr in every workspace", () => {
     expect(fake.closed).toEqual(["w3M:p2"]);
   });
 
-  it("refuses a duplicate owned label across workspaces", () => {
-    const fake = fakeHerdr([claude("w1:p1", { label: "mandem:dup" }), claude("w2:p1", { label: "mandem:dup" })]);
-    expect(() => createHerdrPaneIo({ run: fake.run }).readMap()).toThrow(/Duplicate Herdr pane label: dup/u);
+  it("treats only a duplicated label as ambiguous: reading still works, and launching or killing that label fails", async () => {
+    const fake = fakeHerdr([claude("w1:p1", { name: "eng" }), claude("w8:p1", { label: "mandem:dup" }), claude("w9:p1", { label: "mandem:dup" }), claude("w2:p1", { label: "mandem:fine" })]);
+    const io = createHerdrPaneIo({ parentPaneId: "w1:p1", run: fake.run, runAsync: fake.runAsync, onProblem: () => undefined });
+    const server = await io.readServer();
+    expect(server.owned).toEqual({ dup: ["w8:p1", "w9:p1"], fine: ["w2:p1"] });
+    expect(server.agents.map((agent) => agent.paneId)).toHaveLength(4);
+    expect(io.readMap()).toEqual({ fine: "w2:p1" });
+    await expect(io.killPane("dup")).rejects.toThrow(/Duplicate Herdr pane label: dup/u);
+    await expect(io.launchPane({ window: "agents", label: "dup", command: "x", fresh: true })).rejects.toThrow(/Duplicate Herdr pane label: dup/u);
+    expect(fake.closed).toEqual([]);
+  });
+
+  it("skips and reports a blank owned label and records it cannot read, without failing the rest", async () => {
+    const problems: string[] = [];
+    const fake = fakeHerdr([claude("w1:p1", { name: "eng" }), claude("w5:p1", { label: "mandem: " })], [], {
+      panes: [{ pane_id: 7 }, "junk"],
+      agents: [{ pane_id: "w6:p1" }, { pane_id: "w6:p2", agent_status: "idle", name: "" }],
+    });
+    const io = createHerdrPaneIo({ run: fake.run, runAsync: fake.runAsync, onProblem: (message) => problems.push(message) });
+    const server = await io.readServer();
+    expect(server.owned).toEqual({});
+    expect(server.agents.map((agent) => agent.paneId)).toEqual(["w1:p1", "w5:p1"]);
+    expect(problems.join("\n")).toMatch(/blank/u);
+    expect(problems.length).toBe(5);
+    expect(io.readMap()).toEqual({});
   });
 });

@@ -10,9 +10,9 @@ import { fakeHerdr, type FakeAgent } from "./fakes/herdr";
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0)) await close(); });
 
-function service(agents: readonly FakeAgent[]) {
+function service(agents: readonly FakeAgent[], plain: readonly { paneId: string; label?: string }[] = []) {
   const dir = mkdtempSync(join(tmpdir(), "mandem-any-workspace-"));
-  const herdr = fakeHerdr(agents);
+  const herdr = fakeHerdr(agents, plain);
   const server = startCoordinationServer({ databasePath: join(dir, "coord.sqlite"), port: 0, herdr: { run: herdr.run, runAsync: herdr.runAsync } });
   cleanup.push(async () => { await server.stop(); rmSync(dir, { recursive: true, force: true }); });
   const post = (path: string, body: unknown) => fetch(server.url + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -66,4 +66,61 @@ test("stall checks see every session whatever its workspace", async () => {
   await f.post("/sessions/register", { session: "builder-b", role: "engineer", data: { stream: "issue:2", ownerRole: "orchestrator" } });
   const report = parseStreamReport(await (await f.post("/streams/check", { idleMinutes: 3 })).json());
   expect(report.diagnostics.filter((line) => line.includes("Herdr state"))).toEqual([]);
+});
+
+const stalls = async (f: ReturnType<typeof service>) => parseStreamReport(await (await f.post("/streams/check", { idleMinutes: 3 })).json());
+
+test("two unrelated panes sharing an owned label do not stop a wake or a stall check", async () => {
+  const f = service([builder("w1:p2", "eng", "claude"), { ...builder("w8:p1", "a", "claude"), label: "mandem:x" }, { ...builder("w9:p1", "b", "codex"), label: "mandem:x" }]);
+  await f.post("/sessions/register", { session: "eng", role: "engineer", data: { herdrPaneId: "w1:p2", stream: "issue:1", ownerRole: "orchestrator" } });
+  await f.send("eng");
+  await f.settle(() => f.herdr.prompts.length === 1);
+  expect(f.herdr.prompts.map((prompt) => prompt.target)).toEqual(["w1:p2"]);
+  expect((await f.health()).wakeFailures).toBe(0);
+  expect((await stalls(f)).diagnostics.join("\n")).not.toContain("missing");
+  await f.send("x");
+  await f.settle(() => false);
+  expect(String((await f.health()).lastWakeError)).toContain("More than one");
+});
+
+test("a blank owned label on an unrelated pane does not stop a wake, and is reported", async () => {
+  const f = service([builder("w1:p2", "eng", "claude"), { ...builder("w5:p1", "other", "claude"), label: "mandem: " }]);
+  await f.post("/sessions/register", { session: "eng", role: "engineer", data: { herdrPaneId: "w1:p2" } });
+  await f.send("eng");
+  await f.settle(() => f.herdr.prompts.length === 1);
+  expect(f.herdr.prompts).toHaveLength(1);
+  expect((await f.health()).wakeFailures).toBe(0);
+  expect(String((await f.health()).lastHerdrProblem)).toContain("blank");
+});
+
+test("a message to a name nobody registered never prompts a live agent that merely has that name", async () => {
+  const f = service([builder("w4:p1", "personal", "claude")]);
+  await f.send("personal");
+  await f.send("personal", "stream.need");
+  await f.settle(() => false);
+  expect(f.herdr.prompts).toEqual([]);
+});
+
+test("an unregistered session with an owned pane is woken through that pane", async () => {
+  const f = service([{ ...builder("w4:p1", "whatever", "codex"), label: "mandem:worker" }]);
+  await f.send("worker");
+  await f.settle(() => f.herdr.prompts.length === 1);
+  expect(f.herdr.prompts.map((prompt) => prompt.target)).toEqual(["w4:p1"]);
+});
+
+test("failed wakes are never silent: an ambiguous name, and an owned pane whose agent exited", async () => {
+  const f = service(
+    [builder("w1:p1", "eng", "claude"), { ...builder("w2:p1", "other", "claude"), label: "mandem:eng" }],
+    [{ paneId: "w3:p1", label: "mandem:gone" }],
+  );
+  await f.post("/sessions/register", { session: "eng", role: "engineer" });
+  await f.send("eng");
+  await f.settle(() => false);
+  expect((await f.health()).wakeFailures).toBe(1);
+  expect(String((await f.health()).lastWakeError)).toContain("More than one live Herdr agent is named eng");
+  await f.send("gone");
+  await f.settle(() => false);
+  expect((await f.health()).wakeFailures).toBe(2);
+  expect(String((await f.health()).lastWakeError)).toContain("has no live agent");
+  expect(f.herdr.prompts).toEqual([]);
 });

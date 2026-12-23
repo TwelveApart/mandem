@@ -20,7 +20,7 @@ import type { ReviewPolicy } from "../domain/reviews";
 import { loadReviewConfiguration } from "../infrastructure/review-command-effects";
 import { createStreamMonitor } from "../application/stream-monitor";
 import { createHerdrPaneIo } from "../infrastructure/herdr-pane";
-import { matchLiveAgent } from "../domain/live-agents";
+import { wakeRoute } from "../domain/live-agents";
 export { openCoordinationStores };
 export * from "../infrastructure/coord-client";
 
@@ -57,7 +57,8 @@ export function startCoordinationServer(options: CoordinationServerOptions = {})
   const subscriptions = createSubscriptions();
   const herdrOptions = options.herdr === false ? undefined : options.herdr ?? (
     process.env.HERDR_ENV === "1" ? { ...(process.env.HERDR_PANE_ID ? { parentPaneId: process.env.HERDR_PANE_ID } : {}) } : undefined);
-  const paneIo = herdrOptions ? createHerdrPaneIo(herdrOptions) : undefined;
+  let lastHerdrProblem: string | undefined;
+  const paneIo = herdrOptions ? createHerdrPaneIo({ ...herdrOptions, onProblem: message => { lastHerdrProblem = message; console.error(`mandem: ${message}`); } }) : undefined;
   const paneQueue = paneIo ? createPaneQueue(paneIo) : undefined;
   let wakeFailures = 0;
   let lastWakeError: string | undefined;
@@ -71,14 +72,10 @@ export function startCoordinationServer(options: CoordinationServerOptions = {})
       try {
         const registered = await stores.sessionStore.get(session);
         const registeredPane = typeof registered?.data?.herdrPaneId === "string" ? registered.data.herdrPaneId : undefined;
-        const match = matchLiveAgent(await paneIo.readActivity(), { session, ...(registeredPane ? { paneId: registeredPane } : {}) });
-        if (match.kind === "found") await paneIo.wake(match.agent.paneId, message.topic, message.id);
-        else if (registeredPane || message.type === "stream.need") {
-          throw new Error(match.kind === "ambiguous"
-            ? `More than one live Herdr agent is named ${session}; rename one so a wake reaches the right agent`
-            : registeredPane ? `Registered Herdr pane ${registeredPane} is not a live agent; register the session again with --pane`
-              : "Stream owner has no live Herdr agent with its name or registered pane; name the agent after the session or register --pane before relying on wakes");
-        }
+        const server = await paneIo.readServer();
+        const route = wakeRoute({ session, registered: registered !== undefined, ...(registeredPane ? { paneId: registeredPane } : {}), ...server });
+        if (route.kind === "wake") await paneIo.wake(route.paneId, message.topic, message.id);
+        else if (route.kind === "fail") throw new Error(route.reason);
       } catch (error) {
         wakeFailures++;
         lastWakeError = `Message ${message.id} for ${session}: ${error instanceof Error ? error.message : String(error)}`;
@@ -110,7 +107,7 @@ export function startCoordinationServer(options: CoordinationServerOptions = {})
         if (new URL(request.url).pathname === "/health" && request.method === "GET") {
           try {
             await stores.sessionStore.list();
-            return Response.json({ ok: true, herdr: Boolean(paneIo), wakeFailures, ...(slotDispatcher ? { slotFailures, ...(lastSlotError ? { lastSlotError } : {}) } : {}), ...(lastWakeError ? { lastWakeError } : {}) });
+            return Response.json({ ok: true, herdr: Boolean(paneIo), wakeFailures, ...(lastHerdrProblem ? { lastHerdrProblem } : {}), ...(slotDispatcher ? { slotFailures, ...(lastSlotError ? { lastSlotError } : {}) } : {}), ...(lastWakeError ? { lastWakeError } : {}) });
           } catch { return Response.json({ ok: false, error: "SQLite unavailable" }, { status: 503 }); }
         }
         return handler(request);
