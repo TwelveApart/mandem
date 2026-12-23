@@ -76,7 +76,7 @@ test("every check that can refuse leaves no row, no start and no registration", 
   await expect(f.launcher.launch(request({ session: "Builder_A" }))).rejects.toThrow(/session name/u);
   await expect(f.launcher.launch(request({ session: `x${"a".repeat(32)}` }))).rejects.toThrow(/session name/u);
   await expect(f.launcher.launch(request({ pane: "w6:p1" }))).rejects.toThrow(/folder of pane w6:p1 is \/elsewhere, not \/work\/a/u);
-  await expect(f.launcher.launch(request({ pane: "w7:p1" }))).rejects.toThrow(/labelled mandem:other/u);
+  await expect(f.launcher.launch(request({ pane: "w7:p1" }))).rejects.toThrow(/labelled for the session other/u);
   await expect(f.launcher.launch(request({ session: "taken" }))).rejects.toThrow(/live agent named taken/u);
   await expect(f.launcher.launch(request({ pane: "w9:p1" }))).rejects.toThrow(/already has a live agent/u);
   expect(await f.store.list()).toEqual([]);

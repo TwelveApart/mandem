@@ -136,7 +136,7 @@ export function refusalBeforeReserve(
   }
   for (const [label, panes] of Object.entries(server.owned)) {
     if (label !== request.session && panes.includes(request.pane)) {
-      return `Pane ${request.pane} is labelled mandem:${label}, so Herdr would name its agent ${label}, not ${request.session}; use another pane`;
+      return `Pane ${request.pane} is labelled for the session ${label}, so Mandem would name its agent ${label}, not ${request.session}; use another pane`;
     }
   }
   if (server.agents.some((agent) => agent.name === request.session)) {
