@@ -136,9 +136,40 @@ export interface SelectedReview {
   readonly clean: boolean;
 }
 
+// A comment is a record only when the marker is its first line. A marker on any later line, or a first
+// line with extra text, is a malformed record: it fails closed instead of being skipped.
+const markerOnAnyLine = /^[^A-Za-z0-9\n]*Mandem-Review:/mu;
+
+function isReviewMessage(message: string): boolean {
+  return message.startsWith(`${marker}\n`) || markerOnAnyLine.test(message);
+}
+
+function sameTarget(evidence: ReviewEvidence, target: ReviewTarget): boolean {
+  return (
+    evidence.target.repository.toLowerCase() === target.repository.toLowerCase() &&
+    evidence.target.pull_request === target.pull_request &&
+    evidence.target.head_sha === target.head_sha
+  );
+}
+
+async function newest(
+  matching: readonly { readonly commit: string; readonly evidence: ReviewEvidence }[],
+  isAncestor: (ancestor: string, descendant: string) => Promise<boolean>,
+): Promise<SelectedReview | undefined> {
+  if (matching.length === 0) return undefined;
+  const candidates: typeof matching[number][] = [];
+  for (const candidate of matching) {
+    const descendsFromAll = await Promise.all(matching.map((other) => isAncestor(other.commit, candidate.commit)));
+    if (descendsFromAll.every(Boolean)) candidates.push(candidate);
+  }
+  const selected = candidates.length === 1 ? candidates[0] : undefined;
+  if (!selected) throw new ReviewEvidenceError("matching review records have incomparable newest commits");
+  return { ...selected, clean: selected.evidence.verdict === "clean" };
+}
+
 /**
  * Picks the newest record for the requested issue, repository, pull request and head. A record for any
- * other head never counts. Records that Git cannot order fail closed.
+ * other head never counts. Records that Git cannot order, and records that cannot be parsed, fail closed.
  */
 export async function selectReviewEvidence(
   commits: readonly ReviewCommit[],
@@ -147,27 +178,43 @@ export async function selectReviewEvidence(
 ): Promise<SelectedReview | undefined> {
   const matching: { readonly commit: string; readonly evidence: ReviewEvidence }[] = [];
   for (const commit of commits) {
-    if (!commit.message.startsWith(`${marker}\n`)) continue;
+    if (!isReviewMessage(commit.message)) continue;
     let evidence: ReviewEvidence;
     try {
       evidence = parseReviewEvidence(commit.message);
     } catch (error: unknown) {
       throw new ReviewEvidenceError(`malformed review commit ${commit.commit}: ${error instanceof Error ? error.message : "invalid content"}`);
     }
-    if (
-      evidence.issueId === request.issueId &&
-      evidence.target.repository.toLowerCase() === request.target.repository.toLowerCase() &&
-      evidence.target.pull_request === request.target.pull_request &&
-      evidence.target.head_sha === request.target.head_sha
-    ) matching.push({ commit: commit.commit, evidence });
+    if (evidence.issueId === request.issueId && sameTarget(evidence, request.target)) matching.push({ commit: commit.commit, evidence });
   }
-  if (matching.length === 0) return undefined;
-  const newest: typeof matching = [];
-  for (const candidate of matching) {
-    const descendsFromAll = await Promise.all(matching.map((other) => isAncestor(other.commit, candidate.commit)));
-    if (descendsFromAll.every(Boolean)) newest.push(candidate);
+  return newest(matching, isAncestor);
+}
+
+/**
+ * Looks across the records of every issue for the same repository, pull request and head. It returns the
+ * first issue whose newest record for that head asks for changes. Records it cannot parse are skipped, so
+ * a mistaken record in one issue can be replaced by recording the review in a new issue.
+ */
+export async function findBlockingReview(
+  commits: readonly ReviewCommit[],
+  target: ReviewTarget,
+  isAncestor: (ancestor: string, descendant: string) => Promise<boolean>,
+): Promise<SelectedReview | undefined> {
+  const byIssue = new Map<string, { readonly commit: string; readonly evidence: ReviewEvidence }[]>();
+  for (const commit of commits) {
+    if (!commit.message.startsWith(`${marker}\n`)) continue;
+    let evidence: ReviewEvidence;
+    try {
+      evidence = parseReviewEvidence(commit.message);
+    } catch {
+      continue;
+    }
+    if (!sameTarget(evidence, target)) continue;
+    byIssue.set(evidence.issueId, [...(byIssue.get(evidence.issueId) ?? []), { commit: commit.commit, evidence }]);
   }
-  const selected = newest.length === 1 ? newest[0] : undefined;
-  if (!selected) throw new ReviewEvidenceError("matching review records have incomparable newest commits");
-  return { ...selected, clean: selected.evidence.verdict === "clean" };
+  for (const records of byIssue.values()) {
+    const selected = await newest(records, isAncestor);
+    if (selected && !selected.clean) return selected;
+  }
+  return undefined;
 }

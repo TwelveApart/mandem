@@ -1,5 +1,5 @@
 /** @fileoverview Tests the command that prints a canonical independent-review record. */
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,15 +47,24 @@ describe("record review", () => {
     });
   });
 
-  it("prints a record that parses, and exits 1 when the reviewer is an author", async () => {
+  it("prints a record that parses, and exits 1 when the reviewer is an author or the repository is not origin's", async () => {
     await withReview(async (path) => {
       const script = join(process.cwd(), "scripts", "record-review.ts");
-      const printed = spawnSync("bun", [script, ...base(path)], { cwd: process.cwd(), encoding: "utf8" });
+      const checkout = await mkdtemp(join(tmpdir(), "mandem-review-origin-"));
+      execFileSync("git", ["init", "-q", checkout]);
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/TwelveApart/mandem.git"], { cwd: checkout });
+      const wrongName = base(path).map((value) => (value === "TwelveApart/mandem" ? "BrandonJF/mandem" : value));
+      const renamed = spawnSync("bun", [script, ...wrongName], { cwd: checkout, encoding: "utf8" });
+      expect(renamed.status).toBe(1);
+      expect(renamed.stdout).toBe("");
+      expect(renamed.stderr).toContain("origin");
+      const printed = spawnSync("bun", [script, ...base(path)], { cwd: checkout, encoding: "utf8" });
       expect(printed.status).toBe(0);
       expect(parseReviewEvidence(printed.stdout).reviewerSession).toBe("reviewer-65");
 
       const arguments_ = base(path).map((value) => (value === "reviewer-65" ? "builder-64" : value));
-      const refused = spawnSync("bun", [script, ...arguments_], { cwd: process.cwd(), encoding: "utf8" });
+      const refused = spawnSync("bun", [script, ...arguments_], { cwd: checkout, encoding: "utf8" });
+      await rm(checkout, { recursive: true, force: true });
       expect(refused.status).toBe(1);
       expect(refused.stdout).toBe("");
       expect(refused.stderr).toContain("did not write");

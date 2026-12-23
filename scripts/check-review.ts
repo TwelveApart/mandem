@@ -2,6 +2,7 @@
 import {
   ReviewEvidenceError,
   assertReviewTarget,
+  findBlockingReview,
   selectReviewEvidence,
   type ReviewTarget,
 } from "../src/modules/architecture-standard/domain/review-evidence";
@@ -36,20 +37,16 @@ function commitMessage(rawCommit: string): string {
   return rawCommit.slice(separator + 2);
 }
 
-/**
- * Requires a pushed native issue ref whose newest review record for the exact head is clean. The record
- * format rejects a reviewer who is listed as an author, so a clean result also means the reviewer
- * did not write the change.
- */
-export async function assertCleanReview(request: ReviewRequest, git: GitClient): Promise<CleanReview> {
-  const reference = `refs/issues/${request.issueId}`;
-  const localHead = output(await git.run(["rev-parse", reference]), "local native issue ref");
-  const remoteLine = output(await git.run(["ls-remote", "origin", reference]), "remote native issue ref");
-  if (remoteLine.split(/\s+/u)[0] !== localHead) throw new ReviewDeniedError("local and remote native issue refs differ");
+function originRepository(url: string): string {
+  const match = /github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/u.exec(url.trim());
+  if (!match) throw new ReviewCheckError(`origin is not a GitHub repository: ${url.trim()}`);
+  return `${match[1]}/${match[2]}`;
+}
 
-  const commitList = output(await git.run(["rev-list", reference]), "native issue history");
-  const commits = await Promise.all(
-    commitList
+async function readCommits(git: GitClient, selector: readonly string[], label: string): Promise<readonly { readonly commit: string; readonly message: string }[]> {
+  const list = output(await git.run(["rev-list", ...selector]), label);
+  return Promise.all(
+    list
       .split("\n")
       .filter(Boolean)
       .map(async (commit) => {
@@ -58,19 +55,53 @@ export async function assertCleanReview(request: ReviewRequest, git: GitClient):
         return { commit, message: commitMessage(raw.output) };
       }),
   );
-  let selected;
-  try {
-    selected = await selectReviewEvidence(commits, request, async (ancestor, descendant) => {
-      const result = await git.run(["merge-base", "--is-ancestor", ancestor, descendant]);
-      if (result.exitCode === 0) return true;
-      if (result.exitCode === 1) return false;
-      throw new ReviewCheckError(`review ancestry check failed: ${result.output.trim()}`);
-    });
-  } catch (error: unknown) {
-    if (error instanceof ReviewEvidenceError) throw new ReviewDeniedError(error.message);
-    throw error;
+}
+
+/** Refuses any repository name other than the one that origin names, so every record uses one spelling. */
+export async function assertOriginRepository(git: GitClient, repository: string): Promise<void> {
+  const canonical = originRepository(output(await git.run(["remote", "get-url", "origin"]), "origin URL"));
+  if (canonical.toLowerCase() !== repository.toLowerCase()) {
+    throw new ReviewDeniedError(`repository ${repository} is not the repository that origin names (${canonical})`);
   }
+}
+
+/**
+ * Requires a pushed native issue ref whose newest review record for the exact head is clean. The record
+ * format rejects a reviewer who is listed as an author, so a clean result also means the reviewer
+ * did not write the change. The repository must be the one that origin names. A newer changes-required
+ * record for the same head in any other issue also refuses the merge.
+ */
+export async function assertCleanReview(request: ReviewRequest, git: GitClient): Promise<CleanReview> {
+  await assertOriginRepository(git, request.target.repository);
+  const reference = `refs/issues/${request.issueId}`;
+  const localHead = output(await git.run(["rev-parse", reference]), "local native issue ref");
+  const remoteLine = output(await git.run(["ls-remote", "origin", reference]), "remote native issue ref");
+  if (remoteLine.split(/\s+/u)[0] !== localHead) throw new ReviewDeniedError("local and remote native issue refs differ");
+
+  const isAncestor = async (ancestor: string, descendant: string): Promise<boolean> => {
+    const result = await git.run(["merge-base", "--is-ancestor", ancestor, descendant]);
+    if (result.exitCode === 0) return true;
+    if (result.exitCode === 1) return false;
+    throw new ReviewCheckError(`review ancestry check failed: ${result.output.trim()}`);
+  };
+  const denyEvidenceError = async <T>(work: Promise<T>): Promise<T> => {
+    try {
+      return await work;
+    } catch (error: unknown) {
+      if (error instanceof ReviewEvidenceError) throw new ReviewDeniedError(error.message);
+      throw error;
+    }
+  };
+
+  const own = await readCommits(git, [reference], "native issue history");
+  const selected = await denyEvidenceError(selectReviewEvidence(own, request, isAncestor));
   if (!selected) throw new ReviewDeniedError(`no clean review is recorded for head ${request.target.head_sha}`);
   if (!selected.clean) throw new ReviewDeniedError("the newest review of this head requires changes");
+
+  const everywhere = await readCommits(git, ["--glob=refs/issues/*", "--grep=Mandem-Review:"], "review records in all issues");
+  const blocking = await denyEvidenceError(findBlockingReview(everywhere, request.target, isAncestor));
+  if (blocking) {
+    throw new ReviewDeniedError(`another issue (${blocking.evidence.issueId}) records a newer review of this head that requires changes`);
+  }
   return { reviewCommit: selected.commit, reviewerSession: selected.evidence.reviewerSession };
 }

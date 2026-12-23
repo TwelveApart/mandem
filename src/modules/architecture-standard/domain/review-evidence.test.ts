@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ReviewEvidenceError,
+  findBlockingReview,
   parseReviewEvidence,
   selectReviewEvidence,
   serializeReviewEvidence,
@@ -114,5 +115,70 @@ describe("review evidence", () => {
     await expect(
       selectReviewEvidence([{ commit: "1".repeat(40), message: "Mandem-Review: v1\nverdict: nope\n" }], evidence, never),
     ).rejects.toThrow(/malformed review commit/);
+  });
+
+  it("fails closed when the marker is not on the first line of a comment", async () => {
+    const blocked = serializeReviewEvidence({ ...evidence, verdict: "changes-required", reviewerSession: "reviewer-66" });
+    const never = async (): Promise<boolean> => true;
+    for (const heading of ["Review round 1\n\n", "# Review\n", "> "]) {
+      await expect(
+        selectReviewEvidence([{ commit: "1".repeat(40), message: `${heading}${blocked}` }], evidence, never),
+      ).rejects.toThrow(/malformed review commit/);
+    }
+    await expect(
+      selectReviewEvidence([{ commit: "1".repeat(40), message: "We mention Mandem-Review: v1 inside a sentence.\n" }], evidence, never),
+    ).resolves.toBeUndefined();
+  });
+
+  it("repeats the repository comparison without regard to case", async () => {
+    const lower = { ...evidence, target: { ...evidence.target, repository: "twelveapart/mandem" } };
+    const selected = await selectReviewEvidence(
+      [{ commit: "1".repeat(40), message: serializeReviewEvidence(lower) }],
+      evidence,
+      async () => true,
+    );
+    expect(selected?.clean).toBe(true);
+  });
+});
+
+describe("blocking review in any issue", () => {
+  const blocked = (issueId: string) =>
+    serializeReviewEvidence({ ...evidence, issueId, verdict: "changes-required", reviewerSession: "reviewer-66" });
+  const otherIssue = "11538b56-bd63-42c2-8242-87ac7a76d35d";
+  const inOrder = (order: readonly string[]) => async (ancestor: string, descendant: string): Promise<boolean> =>
+    order.indexOf(ancestor) <= order.indexOf(descendant);
+
+  it("reports a changes-required record that is newest in a different issue", async () => {
+    const order = ["1".repeat(40)];
+    const found = await findBlockingReview(
+      [{ commit: order[0] ?? "", message: blocked(otherIssue) }],
+      evidence.target,
+      inOrder(order),
+    );
+    expect(found).toMatchObject({ clean: false, evidence: { issueId: otherIssue } });
+  });
+
+  it("does not report an issue whose newest record for the head is clean, or other heads", async () => {
+    const order = ["1".repeat(40), "2".repeat(40), "3".repeat(40)];
+    const otherHead = serializeReviewEvidence({ ...evidence, issueId: otherIssue, verdict: "changes-required", reviewerSession: "r", target: { ...evidence.target, head_sha: "d".repeat(40) } });
+    const found = await findBlockingReview(
+      [
+        { commit: order[0] ?? "", message: blocked(otherIssue) },
+        { commit: order[1] ?? "", message: serializeReviewEvidence({ ...evidence, issueId: otherIssue }) },
+        { commit: order[2] ?? "", message: otherHead },
+      ],
+      evidence.target,
+      inOrder(order),
+    );
+    expect(found).toBeUndefined();
+  });
+
+  it("ignores records it cannot parse, so a new issue can replace a mistaken record", async () => {
+    const found = await findBlockingReview(
+      [{ commit: "1".repeat(40), message: `Heading\n${blocked(otherIssue)}` }],
+      evidence.target,
+      async () => true,
+    );
+    expect(found).toBeUndefined();
   });
 });

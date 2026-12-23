@@ -138,8 +138,10 @@ manifest or unavailable reviewer does not count because no reviewer judged the p
 The operator approves each plan. Approval in clear words, in the active Mandem conversation or on
 the issue, covers the plan commit and digest the operator was shown. A standalone `APPROVED` is not
 required. The agent records the approval in the native issue as `Mandem-Approval: v1` with action
-`execute-plan`, pushes that issue ref, and verifies the remote ref before implementation. A changed
-plan needs a new approval.
+`execute-plan`, pushes that issue ref, and verifies the remote ref before implementation. In that
+record, `response` holds the operator's own words (one line, at most 500 characters) and
+`evidence.channel` is `mandem-conversation` or `native-issue`, whichever is where the operator wrote
+them. `decision` records what the words mean. A changed plan needs a new approval.
 
 `apply-ruleset` still needs the operator's own standalone `APPROVED` or `DENIED` response in the
 active Mandem conversation. Before requesting it, state the action and its immutable target: the
@@ -156,26 +158,39 @@ not bypass its approval check.
 
 Agents review and merge the work. The operator does not approve individual merges.
 
-A pull request merges only after a fresh session reviews its exact head and finds nothing to fix.
-The reviewer did not write or revise the change and receives no conversation from its author. An
-author never reviews its own pull request.
+A pull request merges only after a fresh session reviews its exact head and finds nothing that must
+be fixed. The reviewer did not write or revise the change and receives no conversation from its
+author. An author never reviews its own pull request. A review is clean when it has no must-fix
+finding. The author fixes the other findings, or files each as a separate issue, before the merge.
 
-The orchestrating agent records each verdict in the native issue, one record per reviewed head:
+The orchestrating agent records each verdict in the native issue of the work, with the repository
+named as `git remote get-url origin` names it:
 
     git issue comment <issue-id> -m "$(bun run review:record -- --issue <uuid> \
       --repository <owner/name> --pull-request <number> --head <full-sha> --verdict clean \
       --author-session <name> --reviewer-session <name> --review-file <path>)"
 
 Then it pushes that issue ref. The record names every session that wrote the change, the reviewing
-session, and the digest of the review text. Use `--verdict changes-required` for a review that
-found something to fix. A later record for the same head replaces an earlier one.
+session, and the digest of the review text. Use `--verdict changes-required` for a review that found
+something that must be fixed. The newest record for a head decides, so a later record replaces an
+earlier one. The comment must start with the record: Git rejects a comment that has the marker on any
+later line as malformed, and a malformed record blocks its issue.
+
+The record holds only the digest. The orchestrating agent posts the exact review text, the file that
+was digested, as a comment on the pull request, so a reader can hash it and compare.
 
 Merge through `bun run pr:merge:reviewed -- --issue <uuid> --repository <owner/name>
---pull-request <number> --head <full-sha>`. The command refuses when the issue ref is not pushed,
-when no record shows a clean review of that exact head, when the newest record asks for changes,
-when the record lists the reviewer as an author, and when the pull request head has moved. GitHub
-also refuses the merge until `repository-quality` passes on that head. A new commit makes a new
-head, which needs a new review.
+--pull-request <number> --head <full-sha>`. The command refuses when the repository is not the one
+that origin names, when the issue ref is not pushed, when no record shows a clean review of that
+exact head, when the newest record asks for changes, when the record lists the reviewer as an author,
+and when the pull request head has moved. It also refuses when a newer record in another native issue
+asks for changes to the same head. GitHub also refuses the merge until `repository-quality` passes on
+that head. A new commit makes a new head, which needs a new review.
+
+If a malformed record blocks an issue, read that commit first. If it was a mistaken record, create a
+new native issue for the work, record the review there, and merge with that issue's ID; the scan
+across issues skips records it cannot parse. If it was a real request for changes, fix the change and
+get a review of the new head. Never rewrite issue history.
 
 The merge command trusts the session names in the record and cannot check who wrote the change.
 The orchestrating agent is responsible for naming every author session accurately.

@@ -137,4 +137,69 @@ describe("approval contract", () => {
       ),
     ).rejects.toThrow(/incomparable/);
   });
+
+  it("still parses an approval recorded under the old merge-pr rule", () => {
+    const old =
+      "Mandem-Approval: v1\n" +
+      'decision: "approved"\n' +
+      'action: "merge-pr"\n' +
+      'issue_id: "745eda80-1e74-4866-bc95-2f2983b31025"\n' +
+      "target:\n" +
+      '  repository: "BrandonJF/mandem"\n' +
+      "  pull_request: 44\n" +
+      `  head_sha: "${"a".repeat(40)}"\n` +
+      'actor: "operator"\n' +
+      'response: "APPROVED"\n' +
+      "evidence:\n" +
+      '  channel: "mandem-conversation"\n' +
+      "  conversation_id: null\n" +
+      "  message_id: null\n" +
+      '  recorded_at: "2026-07-29T20:00:00Z"\n';
+    expect(parseApproval(old)).toMatchObject({
+      action: "merge-pr",
+      decision: "approved",
+      target: { repository: "BrandonJF/mandem", pull_request: 44, head_sha: "a".repeat(40) },
+    });
+    expect(serializeApproval(parseApproval(old))).toBe(old);
+  });
+
+  describe("plan approval in the operator's own words", () => {
+    const words: ApprovalRecord = {
+      ...executeApproval,
+      response: "Looks right to me. Go ahead and build it.",
+      evidence: { ...executeApproval.evidence, channel: "native-issue", message_id: "comment 3" },
+    };
+
+    it("records the operator's words and where they were said, and authorizes the plan", async () => {
+      const serialized = serializeApproval(words);
+      expect(serialized).toContain('response: "Looks right to me. Go ahead and build it."');
+      expect(serialized).toContain('  channel: "native-issue"');
+      expect(parseApproval(serialized)).toEqual(words);
+      const selected = await selectApproval([{ commit: "a".repeat(40), message: serialized }], executeApproval, async () => true);
+      expect(selected?.authorized).toBe(true);
+    });
+
+    it("does not authorize when the recorded decision is denied", async () => {
+      const denied = { ...words, decision: "denied" as const, response: "Not yet. Change the scope first." };
+      const selected = await selectApproval([{ commit: "a".repeat(40), message: serializeApproval(denied) }], executeApproval, async () => true);
+      expect(selected?.authorized).toBe(false);
+    });
+
+    it("rejects empty words, long words and an unknown channel", () => {
+      expect(() => serializeApproval({ ...words, response: " " })).toThrow(ApprovalContractError);
+      expect(() => serializeApproval({ ...words, response: "x".repeat(501) })).toThrow(ApprovalContractError);
+      expect(() => parseApproval(serializeApproval(words).replace('"native-issue"', '"chat"'))).toThrow(ApprovalContractError);
+    });
+
+    it("keeps apply-ruleset strict: only a standalone response from the conversation", () => {
+      const ruleset: ApprovalRecord = {
+        ...executeApproval,
+        action: "apply-ruleset",
+        target: { plan_sha256: "3".repeat(64), ruleset_sha256: "4".repeat(64), implementation_sha: "5".repeat(40) },
+      };
+      expect(() => serializeApproval({ ...ruleset, response: "Looks right to me." })).toThrow(ApprovalContractError);
+      expect(() => serializeApproval({ ...ruleset, evidence: { ...ruleset.evidence, channel: "native-issue" } })).toThrow(ApprovalContractError);
+      expect(parseApproval(serializeApproval(ruleset))).toEqual(ruleset);
+    });
+  });
 });
