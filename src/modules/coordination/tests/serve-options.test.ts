@@ -37,6 +37,11 @@ describe("serve options", () => {
     expect(() => serveOptions(["--consumer", "Bad Name", "--port", "8201"], env)).toThrow(/consumer name/u);
   });
 
+  it("an empty or malformed port is refused, not read as a random port", () => {
+    for (const port of ["", " ", "12a", "-1", "65536", "1.5"]) expect(() => serveOptions(["--consumer", "a", "--port", port], env), JSON.stringify(port)).toThrow(/--port must be a whole number/u);
+    expect(serveOptions(["--port", "0"], env)).toMatchObject({ port: 0 });
+  });
+
   it("a consumer's port must be a whole number, and never the existing consumer's by accident", () => {
     expect(() => serveOptions(["--consumer", "alpha", "--port", "abc"], env)).toThrow(/port/u);
     expect(() => serveOptions(["--consumer", "alpha", "--port", "8991"], env)).toThrow(/8991.*existing consumer/u);

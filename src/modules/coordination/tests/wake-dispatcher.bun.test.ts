@@ -1,4 +1,4 @@
-/** @fileoverview Wakes that fail are kept, and tried once more when Herdr comes back, unless they no longer matter. */
+/** @fileoverview Wakes that fail are kept per session, and tried once when Herdr is back, unless they no longer matter. */
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { createWakeDispatcher } from "../application/wake-dispatcher";
@@ -7,81 +7,162 @@ import { createHerdrPaneIo } from "../infrastructure/herdr-pane";
 import { createSqliteWakeStore } from "../infrastructure/sqlite-wake-store";
 import { fakeHerdr } from "./fakes/herdr";
 
-const message = (id: string, session = "eng"): PlaneMessage => ({ id, topic: `session:${session}`, type: "note", subject: "s", sender: "orch", ts: "2026-12-23T00:00:00.000Z", ackedBy: [] });
+const message = (id: string, session = "eng", type = "note"): PlaneMessage => ({ id, topic: `session:${session}`, type, subject: "s", sender: "orch", ts: "2026-12-23T00:00:00.000Z", ackedBy: [] });
 
-function setup(options: { registered?: Record<string, { paneId?: string }>; acked?: Set<string> } = {}) {
+function setup(options: { registered?: Record<string, { paneId?: string }>; agents?: Parameters<typeof fakeHerdr>[0] } = {}) {
   const db = new Database(":memory:");
-  const herdr = fakeHerdr([{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }]);
+  const herdr = fakeHerdr(options.agents ?? [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }]);
   const io = createHerdrPaneIo({ run: herdr.run, runAsync: herdr.runAsync });
   let time = Date.parse("2026-12-23T00:00:00Z");
   const registered = options.registered ?? { eng: { paneId: "w1:p1" } };
-  const acked = options.acked ?? new Set<string>();
+  /** Acknowledged message IDs by topic. */
+  const acked = new Set<string>();
+  const sent: string[] = [];
   const failures: string[] = [];
+  const problems: string[] = [];
+  const possibly: string[] = [];
+  const state = { stopped: false, dbFails: false };
+  const store = createSqliteWakeStore(db);
   const make = () => createWakeDispatcher({
-    store: createSqliteWakeStore(db), herdr: io, now: () => new Date(time),
+    store: { ...store, async keep(...args) { if (state.dbFails) throw new Error("database is locked"); return store.keep(...args); } },
+    herdr: io, now: () => new Date(time),
     sessions: { async get(session) { return registered[session] ? { paneId: registered[session]?.paneId } : undefined; } },
-    messages: { async isAcknowledged(topic, id) { return acked.has(`${topic}#${id}`); } },
-    onFailure: (text) => failures.push(text),
+    messages: { async unacknowledgedSince(topic, id) { return sent.filter((candidate) => candidate.startsWith(`${topic}#`) && Number(candidate.split("#")[1]) >= Number(id) && !acked.has(candidate)).length; } },
+    onFailure: (text) => failures.push(text), onProblem: (text) => problems.push(text), onPossiblyDelivered: (text) => possibly.push(text), stopped: () => state.stopped,
   });
-  return { db, herdr, registered, acked, failures, dispatcher: make(), make, advance: (ms: number) => { time += ms; } };
+  /** A message exists in the inbox, then its wake is tried. */
+  const post = async (dispatcher: ReturnType<typeof make>, m: PlaneMessage) => { sent.push(`${m.topic}#${m.id}`); await dispatcher.attempt(m); };
+  return { db, herdr, registered, acked, failures, problems, possibly, state, dispatcher: make(), make, post, advance: (ms: number) => { time += ms; } };
 }
+
+const ids = (prompts: readonly { readonly text: string }[]) => prompts.map((prompt) => prompt.text.match(/(?:message|newest is) (\d+)/u)?.[1]);
 
 test("a wake that works is delivered once and kept nowhere", async () => {
   const f = setup();
-  await f.dispatcher.attempt(message("1"));
+  await f.post(f.dispatcher, message("1"));
   expect(f.herdr.prompts).toHaveLength(1);
-  expect(await f.dispatcher.pending()).toEqual({ count: 0 });
+  expect(await f.dispatcher.pending()).toEqual({ count: 0, possiblyDelivered: 0 });
 });
 
-test("a wake that fails while Herdr is away is kept, and is tried once when Herdr is back, oldest first", async () => {
-  const f = setup();
+test("wakes that fail while Herdr is away are kept per session and sent as one prompt per session when it is back", async () => {
+  const f = setup({ registered: { eng: { paneId: "w1:p1" }, qa: { paneId: "w2:p1" } }, agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }, { paneId: "w2:p1", kind: "codex", status: "idle", name: "qa" }] });
   f.herdr.setDown(true);
-  await f.dispatcher.attempt(message("1"));
+  await f.post(f.dispatcher, message("1"));
   f.advance(1000);
-  await f.dispatcher.attempt(message("2"));
-  expect(await f.dispatcher.pending()).toEqual({ count: 2, oldest: "2026-12-23T00:00:00.000Z" });
-  expect(f.failures).toHaveLength(2);
-  await f.dispatcher.retryPending(); // still away: both stay, each with one more attempt
+  await f.post(f.dispatcher, message("2", "qa"));
+  for (const id of ["3", "4", "5"]) await f.post(f.dispatcher, message(id)); // five messages: four for eng, one for qa
+  expect(await f.dispatcher.pending()).toEqual({ count: 2, oldest: "2026-12-23T00:00:00.000Z", possiblyDelivered: 0 });
+  await f.dispatcher.retryPending(); // still away: both stay
   expect(await f.dispatcher.pending()).toMatchObject({ count: 2 });
   f.herdr.setDown(false);
   await f.dispatcher.retryPending();
-  expect(f.herdr.prompts.map((prompt) => prompt.text.match(/message (\d+)/u)?.[1])).toEqual(["1", "2"]);
-  expect(await f.dispatcher.pending()).toEqual({ count: 0 });
-  await f.dispatcher.retryPending(); // nothing is delivered twice
+  expect(f.herdr.prompts).toHaveLength(2);
+  expect(ids(f.herdr.prompts)).toEqual(["5", "2"]); // oldest session first, each told of its newest message
+  expect(f.herdr.prompts[0]?.text).toMatch(/4 messages waiting on session:eng/u);
+  expect(await f.dispatcher.pending()).toEqual({ count: 0, possiblyDelivered: 0 });
+  await f.dispatcher.retryPending();
   expect(f.herdr.prompts).toHaveLength(2);
 });
 
-test("a pending wake is dropped, not delivered, when its message was acknowledged or its session is gone", async () => {
-  const f = setup({ registered: { eng: { paneId: "w1:p1" }, gone: { paneId: "w1:p1" } } });
+test("the rows are bounded by the number of sessions, however many messages wait", async () => {
+  const f = setup();
   f.herdr.setDown(true);
-  await f.dispatcher.attempt(message("1"));
-  await f.dispatcher.attempt(message("2", "gone"));
-  await f.dispatcher.attempt(message("3"));
-  f.acked.add("session:eng#1");
-  delete f.registered.gone;
+  for (let id = 1; id <= 30; id++) await f.post(f.dispatcher, message(String(id)));
+  expect(f.db.query("SELECT 1 FROM session_wakes").all()).toHaveLength(1);
   f.herdr.setDown(false);
   await f.dispatcher.retryPending();
-  expect(f.herdr.prompts.map((prompt) => prompt.text.match(/message (\d+)/u)?.[1])).toEqual(["3"]);
-  expect(await f.dispatcher.pending()).toEqual({ count: 0 });
+  expect(f.herdr.prompts).toHaveLength(1);
+});
+
+test("a pending wake is dropped, not prompted, when every message in it was acknowledged or the route says nobody is to be woken", async () => {
+  const f = setup({ registered: { eng: { paneId: "w1:p1" }, plain: {} } });
+  f.herdr.setDown(true);
+  await f.post(f.dispatcher, message("1"));
+  await f.post(f.dispatcher, message("2", "plain")); // registered with no pane and no agent: a polling session, nobody to wake
+  f.acked.add("session:eng#1");
+  f.herdr.setDown(false);
+  await f.dispatcher.retryPending();
+  expect(f.herdr.prompts).toEqual([]);
+  expect(await f.dispatcher.pending()).toEqual({ count: 0, possiblyDelivered: 0 });
+});
+
+test("a message for a session that was never registered but owns a pane is still woken after an outage", async () => {
+  const f = setup({ registered: {}, agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng", label: "mandem:eng" }] });
+  f.herdr.setDown(true);
+  await f.post(f.dispatcher, message("1"));
+  expect(await f.dispatcher.pending()).toMatchObject({ count: 1 });
+  f.herdr.setDown(false);
+  await f.dispatcher.retryPending();
+  expect(f.herdr.prompts).toHaveLength(1);
+  expect(f.herdr.prompts[0]?.target).toBe("w1:p1");
 });
 
 test("a wake that fails again while connected stays pending for the next reconnect and is not looped", async () => {
   const f = setup({ registered: { eng: { paneId: "w9:p9" } } }); // registered to a pane with no agent
-  await f.dispatcher.attempt(message("1"));
+  await f.post(f.dispatcher, message("1"));
   expect(await f.dispatcher.pending()).toMatchObject({ count: 1 });
   await f.dispatcher.retryPending();
-  const rows = f.db.query<{ attempts: number }, []>("SELECT attempts FROM pending_wakes").all();
-  expect(rows).toEqual([{ attempts: 2 }]);
+  expect(f.db.query<{ attempts: number }, []>("SELECT attempts FROM session_wakes").all()).toEqual([{ attempts: 2 }]);
   expect(f.herdr.prompts).toEqual([]);
+});
+
+test("a prompt that timed out may have arrived: it is recorded as possibly delivered and never sent again by itself", async () => {
+  const f = setup();
+  f.herdr.setFault({ promptTimesOut: true });
+  await f.post(f.dispatcher, message("1"));
+  expect(f.herdr.prompts).toHaveLength(1); // the prompt command ran, and did not return
+  expect(f.possibly).toHaveLength(1);
+  expect(f.possibly[0]).toContain("for eng");
+  expect(await f.dispatcher.pending()).toEqual({ count: 0, possiblyDelivered: 1 });
+  f.herdr.setFault({});
+  await f.dispatcher.retryPending();
+  expect(f.herdr.prompts).toHaveLength(1);
+  // The same for a kept wake whose retry times out.
+  const g = setup();
+  g.herdr.setDown(true);
+  await g.post(g.dispatcher, message("1"));
+  g.herdr.setDown(false);
+  g.herdr.setFault({ promptTimesOut: true });
+  await g.dispatcher.retryPending();
+  g.herdr.setFault({});
+  await g.dispatcher.retryPending();
+  expect(g.herdr.prompts).toHaveLength(1);
+  expect(await g.dispatcher.pending()).toEqual({ count: 0, possiblyDelivered: 1 });
+});
+
+test("a failing database write is reported and never thrown, from a live wake or a retry", async () => {
+  const f = setup();
+  f.herdr.setDown(true);
+  f.state.dbFails = true;
+  await expect(f.post(f.dispatcher, message("1"))).resolves.toBeUndefined();
+  expect(f.problems.join(" ")).toContain("database is locked");
+  f.state.dbFails = false;
+  await f.post(f.dispatcher, message("2"));
+  f.state.dbFails = true;
+  await f.post(f.dispatcher, message("3"));
+  f.herdr.setDown(false);
+  await expect(f.dispatcher.retryPending()).resolves.toBeUndefined();
+});
+
+test("a retry stops between wakes when the service stops", async () => {
+  const f = setup({ registered: { eng: { paneId: "w1:p1" }, qa: { paneId: "w2:p1" } }, agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }, { paneId: "w2:p1", kind: "codex", status: "idle", name: "qa" }] });
+  f.herdr.setDown(true);
+  await f.post(f.dispatcher, message("1"));
+  await f.post(f.dispatcher, message("2", "qa"));
+  f.herdr.setDown(false);
+  f.state.stopped = true;
+  await f.dispatcher.retryPending();
+  expect(f.herdr.prompts).toEqual([]);
+  expect(await f.dispatcher.pending()).toMatchObject({ count: 2 });
 });
 
 test("pending wakes survive a restart of the service", async () => {
   const f = setup();
   f.herdr.setDown(true);
-  await f.dispatcher.attempt(message("1"));
+  await f.post(f.dispatcher, message("1"));
   const restarted = f.make();
   f.herdr.setDown(false);
   await restarted.retryPending();
   expect(f.herdr.prompts).toHaveLength(1);
-  expect(await restarted.pending()).toEqual({ count: 0 });
+  expect(await restarted.pending()).toEqual({ count: 0, possiblyDelivered: 0 });
 });

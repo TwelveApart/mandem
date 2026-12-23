@@ -16,8 +16,11 @@ pane commands. Nothing was prompted, renamed, closed or moved.
 
 - `herdr pane list` and `herdr agent list` with no `--workspace` list every workspace on the server.
   Both answer `{ "id", "result": { "type", "panes" | "agents" } }`.
-- Pane IDs are workspace-qualified (`w3J:p4`). Closed pane IDs are not reused. A moved pane gets a
-  new ID, so a stored pane ID can go stale, and it then fails instead of reaching another agent.
+- Pane IDs are workspace-qualified (`w3J:p4`). In the read-only checks of Herdr 0.9.0, a closed pane's ID was not given to a later pane. That is
+  observed, not promised: nothing in Herdr's documentation says it, and I did not test a Herdr restart. A moved
+  pane gets a new ID, so a stored pane ID can go stale. Mandem does not rely on non-reuse for safety: a wake
+  trusts the registered pane, so if an ID were reused it would prompt whatever agent sits there. That is why a
+  release clears the registered pane, and why a launch refuses an agent it cannot tie to its pane.
 - An agent record has `pane_id`, `workspace_id`, `agent` (`claude` or `codex` here), `agent_status`
   (`idle`, `working`, `done`, `blocked`, `unknown`), `agent_session`, `terminal_title` and an optional
   `name` and `interactive_ready`. A pane that holds no agent has no `agent` and status `unknown`.
@@ -40,7 +43,7 @@ pane commands. Nothing was prompted, renamed, closed or moved.
   fail the wake. None fails it only for a `stream.need`, a stale registered pane, or an owned pane that
   lost its agent; a session that only polls its inbox is not failing. Failures count in `/health`. Entries that the case does not name cannot change the answer.
 - **A registered pane is trusted, and that is a risk.** The wake prompts whichever agent is in the
-  registered pane, even if its name is not the session's. Herdr never reuses a pane ID, so a stale ID
+  registered pane, even if its name is not the session's. Herdr was not seen to reuse a pane ID (observed, not promised), so a stale ID
   fails. But a person can start another agent in a live pane, and the wake then prompts it. The stream
   monitor reports that as an identity mismatch; the wake does not refuse it. Refusing would make a wake
   depend on a name that an unnamed agent does not have.
@@ -115,7 +118,9 @@ into rules 1 to 3, 5 and 6. They replace the first version.
    launch holds the stream, session, pane or worktree, that no live agent has the name or sits in the
    pane, and the session registry: when any registered session, the requested one or any other bound to the
    same stream, has a live agent, found by its registered pane or by its name when it has no pane, the
-   launch is refused, however that session was started. A launch is also refused while Herdr's listing
+   launch is refused, however that session was started. An open launch that holds the registered pane does not
+   excuse the agent there unless the agent's name is that launch's session, which a confirmed launch
+   guarantees: a row on a pane is no proof that the agent in it belongs to the row. A launch is also refused while Herdr's listing
    holds a record that cannot be read, because that record could be the agent that decides the answer.
    Wakes still skip such a record. A refusal leaves no row and no registration.
 3. **A start has a deadline, stored on the row.** The deadline is the reservation time, the profile's
@@ -221,38 +226,56 @@ Nothing was started, stopped or changed. The one real server was untouched.
    `--no-herdr`. The command is `--herdr-command PATH` (default: `HERDR_BIN_PATH`, then `herdr` on the
    `PATH`) and the socket is `--herdr-socket PATH` (default: Herdr's own default). Run inside a pane,
    it still works as before. The old pane-splitting launch keeps its clear refusal without a parent pane.
-2. **Herdr may be absent, at start or later.** The service never exits for want of Herdr. It keeps a
-   connection state, `connected` or `disconnected`, with the time of the last change and the reason,
-   taken from `herdr status server --json` every 5 seconds and from every Herdr call. An answer of
-   `server_not_running`, a missing command, a timeout or `compatible: false` is `disconnected`, each
-   with its own reason. There is no cached failure: the next probe or call tries again, so a Herdr that
-   returns is picked up without a restart.
-3. **Wakes missed while disconnected are not lost.** A wake that fails is recorded in SQLite
-   (`pending_wakes`: message ID, topic, type, first failure, attempts, last error) and removed when it succeeds,
-   when the message is acknowledged, or when its session is no longer registered; a retry skips those without
-   a prompt. When the state changes to `connected`, each pending wake is tried once,
-   oldest first. A restart of the service counts as a reconnect. Nothing loops: a wake that fails again
-   stays pending for the next reconnect, and shows in health. A pending wake has no timer and no time limit:
-   it waits until the next reconnect or restart, and the README says so.
+2. **Herdr may be absent, at start or later. Only the probe changes the state.** The service never exits
+   for want of Herdr. It keeps a connection state, `connected` or `disconnected`, with the time of the last
+   change and the reason. Only a probe sets it, every 5 seconds. The probe asks `herdr status server --json`
+   and then lists the agents, because a Herdr whose status answers while its listings hang is not usable. An
+   answer of `server_not_running`, a missing command, a timeout, `compatible: false` or a failing listing is
+   `disconnected`, each with its own reason. A call that fails as unavailable does not set the state: it asks
+   for an immediate probe, which runs at most once at a time. A call that succeeds changes nothing, so a slow
+   or half-working Herdr cannot make the state flap, and `compatible: false` stays `disconnected` until a
+   probe says otherwise. There is no cached failure, so a Herdr that returns is picked up without a restart.
+   Each change is logged with its reason, so the journal shows an outage.
+3. **Wakes missed while disconnected are not lost, and each session is prompted once.** A wake that fails is
+   recorded in SQLite in `pending_wakes`, one row per session topic (first and newest message ID, how many
+   messages, whether one was a `stream.need`, first failure, attempts, last error). A prompt only says to read
+   the inbox, so one prompt per session is enough, and the rows are bounded by the number of sessions. When a
+   probe changes the state to `connected`, and when the service starts, each row is tried once, oldest first,
+   with one prompt per session. `wakeRoute` decides who is prompted, as for a live wake: a session that was
+   never registered but owns a pane is woken, and a row whose route says nobody is dropped. A row is dropped,
+   without a prompt, when every message from its first failed one on has been acknowledged. A prompt that
+   succeeds also removes the session's row. A prompt that times out may have arrived, so it is recorded as
+   possibly delivered: logged and shown in health, removed from the rows, and never sent again by itself. The
+   message stays in the inbox. Nothing loops: a wake that fails otherwise stays for the next reconnect and
+   shows in health. A pending wake has no timer and no time limit: it waits until the next reconnect or
+   restart, and the README says so. A retry stops between wakes when the service stops, and a failing database
+   write while recording a wake is logged, never fatal.
 4. **Health tells the truth.** `/health` reports `herdr` as `"connected"`, `"disconnected"` or
-   `"disabled"`, with `herdrSince`, `herdrReason` and `pendingWakes`. When Herdr is expected and
-   `disconnected`, it answers `ok: false` with HTTP 503, so `mandem health` exits non-zero and a
-   supervisor sees it. `disabled` is ok. A reachable service with a Herdr problem is not `ok: true`;
-   this is the case #63 recorded. Missing SQLite stays `ok: false` as today.
+   `"disabled"`, with `herdrSince`, `herdrReason`, `pendingWakes` (sessions waiting) and
+   `possiblyDeliveredWakes`. When Herdr is expected and
+   `disconnected`, it answers `ok: false` with HTTP 503, so `mandem health` exits non-zero, prints the answer
+   with its reason, and a supervisor sees it. `disabled` is ok. A reachable service with a Herdr problem is not
+   `ok: true`; this is the case #63 recorded. Missing SQLite stays `ok: false` as today. `isCoordServiceHealthy`
+   is false while Herdr is away, so a caller that wants "is anything listening" must not use it to decide to
+   start a second service.
 5. **One name, one port, one database per consumer.** `mandem serve --consumer NAME` takes a name
    (`[a-z][a-z0-9-]{0,31}`) and has no default port or database for it: `--port` is required, and the
    database is `$XDG_STATE_HOME/mandem/consumers/NAME/coordination.sqlite`, `0600`, in a `0700` folder.
    The port is bound on `127.0.0.1` only (already so in code; a test pins it). A service without a name is
    the existing consumer's: port 8991 or `COORD_SERVICE_PORT`, `$XDG_STATE_HOME/mandem/coordination.sqlite`,
    unchanged.
-6. **The consumer's name is in the pane label, so two services cannot close each other's panes.** A
-   named service labels its panes `mandem[NAME]:SESSION` and owns only labels with that exact prefix. An
-   unnamed service keeps `mandem:SESSION` and owns only those. The two prefixes cannot match each other,
-   because `mandem:` never begins `mandem[`. So an existing consumer's labels keep working with no
-   change, and at most one service on a Herdr server may be unnamed. Reads, kills, launches, the duplicate
-   check and the wake rule all go through one function that maps a label to its owner. Agent names are
-   unique on a Herdr server, so two consumers must not give two agents one session name; a consumer
-   prefixes its names, and a launch already refuses a name a live agent has.
+6. **A label has an owner, and an agent in another owner's pane is not ours.** A named service labels its
+   panes `mandem[NAME]:SESSION`; an unnamed service keeps `mandem:SESSION`. One function parses every Mandem
+   label into `{consumer, session}`, with the unnamed consumer as its own value. The two forms cannot be
+   confused, because `mandem:` never begins `mandem[`. A service owns only the panes whose consumer is its
+   own, so an existing consumer's labels keep working with no change, and at most one service on a Herdr
+   server may be unnamed. A pane owned by another consumer is foreign. A launch refuses a foreign pane. Wakes,
+   name matching, stall checks and kills skip the agents in foreign panes, so a service never prompts, counts
+   or closes another consumer's agent. A foreign agent still counts for one thing: a launch refuses a session
+   name that a foreign agent already has, because Herdr's names are unique on a server. Agent names are unique
+   on a Herdr server, so two consumers must not give two agents one session name; a consumer prefixes its
+   names. A pane with a label that no consumer parses (blank, or a bracketed name that is not valid) is
+   logged and ignored.
 7. **Install, update, remove, with one command.** `mandem service install|update|remove|status|rollback
    --consumer NAME`. Each first prints what it will do: the files it writes, the unit text, the commands
    it runs, and the backup it takes. It changes nothing until it is run again with `--apply`.
@@ -402,6 +425,14 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
 
 - 2026-12-23: the existing wake reads a registered pane ID without checking that it is live, and the
   existing activity read drops every agent outside the service's workspace. Part 2 repairs both.
+
+- 2026-12-24: the review of #78 (four must-fix) changed four rules. A label has an owner, and a service skips
+  agents in panes that another consumer owns (rule 6). An open launch row on a pane vouches only for an agent
+  with the launch's session name (rule 8, #77). Only the probe changes the connection state, and the probe also
+  lists agents; a prompt that timed out is never sent again by itself (rule 2). Kept wakes are one row per
+  session, and `wakeRoute` decides who is woken (rule 3). Also fixed: stream claims while Herdr is unreadable,
+  shutdown between wakes, a failing database write while keeping a wake, `mandem health` showing the reason, an
+  empty `--port`, and the label in the shared-label message. The Herdr pane-ID statement is now "observed, not promised".
 
 ## Current result
 

@@ -25,8 +25,9 @@ export function serveOptions(args: string[], env: Record<string, string | undefi
   if (noHerdr && (flags["herdr-command"] !== undefined || flags["herdr-socket"] !== undefined)) throw new Error("--no-herdr cannot be combined with --herdr-command or --herdr-socket");
   const consumer = flags.consumer === undefined ? undefined : consumerName(flags.consumer);
   if (consumer !== undefined && flags.port === undefined) throw new Error("--port is required with --consumer: a named service has no default port");
+  if (flags.port !== undefined && !/^\d{1,5}$/u.test(flags.port)) throw new Error("--port must be a whole number from 0 to 65535");
   const port = flags.port === undefined ? undefined : Number(flags.port);
-  if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) throw new Error("--port must be a whole number from 0 to 65535");
+  if (port !== undefined && port > 65535) throw new Error("--port must be a whole number from 0 to 65535");
   if (consumer !== undefined && port === existingConsumerPort) throw new Error(`Port ${existingConsumerPort} belongs to the existing consumer; a named service needs its own port`);
   const command = flags["herdr-command"] ?? env.HERDR_BIN_PATH;
   const herdr: false | HerdrServiceOptions = noHerdr ? false : {

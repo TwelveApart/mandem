@@ -46,25 +46,32 @@ test("the socket path reaches the command as HERDR_SOCKET_PATH, and other failur
   expect(String(failure)).toContain("no such pane");
 });
 
-test("the probe says why Herdr is not usable: not running, or not compatible", async () => {
+test("the probe says why Herdr is not usable: not running, not compatible, or listings that fail", async () => {
   const running = { status: "running", running: true, compatible: true, version: "0.9.0" };
-  await probeHerdr(async () => running);
+  const listing = async (args: string[]): Promise<unknown> => (args[0] === "status" ? running : { result: { agents: [] } });
+  await probeHerdr(listing);
   await expect(probeHerdr(async () => ({ status: "not_running", running: false, socket: "/s.sock" }))).rejects.toMatchObject({ reason: "server_not_running" });
   await expect(probeHerdr(async () => ({ ...running, compatible: false, version: "0.1.0" }))).rejects.toMatchObject({ reason: "incompatible" });
   await expect(probeHerdr(async () => "garbage")).rejects.toMatchObject({ reason: "unreadable" });
+  const hanging = async (args: string[]): Promise<unknown> => { if (args[0] === "status") return running; throw new HerdrUnavailable("timeout", "did not answer in time"); };
+  await expect(probeHerdr(hanging)).rejects.toMatchObject({ reason: "listing_failed", message: expect.stringContaining("agent list") });
 });
 
-test("a connection starts disconnected, follows the probe and every call, and picks Herdr up again with no restart", async () => {
+test("only the probe sets the state: a failed call asks for a probe, and a call that works changes nothing", async () => {
   let up = false;
+  let probes = 0;
   let clock = Date.parse("2026-12-23T00:00:00Z");
   const connected: string[] = [];
+  const changes: string[] = [];
   const connection = createHerdrConnection({
-    probe: async () => { if (!up) throw new HerdrUnavailable("server_not_running", "no herdr server is running"); },
-    now: () => new Date(clock), onConnected: () => { connected.push(new Date(clock).toISOString()); },
+    probe: async () => { probes++; if (!up) throw new HerdrUnavailable("server_not_running", "no herdr server is running"); },
+    now: () => new Date(clock), onConnected: () => { connected.push(new Date(clock).toISOString()); }, onChange: (state) => { changes.push(`${state.state}: ${state.reason ?? "ok"}`); },
   });
   expect(connection.current()).toMatchObject({ state: "disconnected" });
   await connection.check();
   expect(connection.current()).toMatchObject({ state: "disconnected", reason: "no herdr server is running", since: "2026-12-23T00:00:00.000Z" });
+  connection.note(); // a call that works says nothing about the state
+  expect(connection.current().state).toBe("disconnected");
   clock += 5000;
   await connection.check(); // still down: the same state keeps its time
   expect(connection.current().since).toBe("2026-12-23T00:00:00.000Z");
@@ -75,14 +82,23 @@ test("a connection starts disconnected, follows the probe and every call, and pi
   expect(connected).toEqual(["2026-12-23T00:00:10.000Z"]);
   await connection.check(); // staying connected does not fire again
   expect(connected).toHaveLength(1);
-  clock += 1000;
-  connection.note(new HerdrUnavailable("timeout", "herdr took too long")); // a call that fails is seen before the next probe
-  expect(connection.current()).toMatchObject({ state: "disconnected", reason: "herdr took too long" });
-  connection.note(new Error("pane_not_found")); // an ordinary error says nothing about the connection
-  expect(connection.current().state).toBe("disconnected");
-  connection.note();
+  // A call that fails as unavailable while the probe still answers: one probe, no change, no second `connected`.
+  const before = probes;
+  connection.note(new HerdrUnavailable("timeout", "herdr took too long"));
+  await connection.check();
+  expect(probes).toBe(before + 1);
   expect(connection.current().state).toBe("connected");
-  expect(connected).toHaveLength(2);
+  expect(connected).toHaveLength(1);
+  connection.note(new Error("pane_not_found")); // an ordinary error asks for nothing
+  await connection.check();
+  expect(probes).toBe(before + 2); // only the explicit check above ran
+  // When the probe fails after a failed call, that is the change.
+  up = false;
+  clock += 1000;
+  connection.note(new HerdrUnavailable("timeout", "herdr took too long"));
+  await connection.check();
+  expect(connection.current()).toMatchObject({ state: "disconnected", reason: "no herdr server is running" });
+  expect(changes).toEqual(["disconnected: no herdr server is running", "connected: ok", "disconnected: no herdr server is running"]);
 });
 
 test("a timer probes every interval until stopped, and a probe never overlaps itself", async () => {

@@ -106,8 +106,9 @@ function registeredLive(registrations: readonly Registration[], server: LiveServ
   for (const entry of registrations) {
     const on = entry.stream === undefined ? "" : ` on stream ${entry.stream}`;
     const inPane = entry.paneId === undefined ? undefined : server.agents.find((agent) => agent.paneId === entry.paneId);
-    const heldByOther = open.some((launch) => launch.pane === entry.paneId && launch.session !== entry.session);
-    if (inPane && !heldByOther) {
+    // An open launch on a pane vouches only for an agent that has the launch's own session name, which a confirmed launch gives it.
+    const vouched = inPane !== undefined && open.some((launch) => launch.pane === entry.paneId && launch.session !== entry.session && inPane.name === launch.session);
+    if (inPane && !vouched) {
       const who = inPane.name === undefined ? "with no name" : `named ${inPane.name}`;
       return `The session ${entry.session} is registered${on} to pane ${entry.paneId}, where a live agent ${who} is running. If it is ${entry.session}'s agent, end it in pane ${entry.paneId}; if the registration is stale, register ${entry.session} again with its correct pane or stream. Then launch again`;
     }
@@ -134,12 +135,14 @@ export function refusalBeforeReserve(
   if (pane.folder !== undefined && pane.folder !== spec.worktree) {
     return `The folder of pane ${request.pane} is ${pane.folder}, not ${spec.worktree}; open the pane in the worktree before launching`;
   }
+  const foreign = server.foreignPanes?.find((candidate) => candidate.paneId === request.pane);
+  if (foreign) return `Pane ${request.pane} is labelled ${foreign.label}, which ${foreign.consumer === undefined ? "the unnamed consumer" : `the consumer ${foreign.consumer}`} owns, not this service; use another pane`;
   for (const [label, panes] of Object.entries(server.owned)) {
     if (label !== request.session && panes.includes(request.pane)) {
       return `Pane ${request.pane} is labelled for the session ${label}, so Mandem would name its agent ${label}, not ${request.session}; use another pane`;
     }
   }
-  if (server.agents.some((agent) => agent.name === request.session)) {
+  if (server.agents.some((agent) => agent.name === request.session) || server.foreign?.some((agent) => agent.name === request.session)) {
     return `A live agent named ${request.session} already exists; inspect it before launching`;
   }
   if (server.agents.some((agent) => agent.paneId === request.pane)) {

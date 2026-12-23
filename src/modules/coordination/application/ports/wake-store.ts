@@ -1,19 +1,24 @@
-/** @fileoverview Wakes that failed and are waiting for the next reconnect. */
+/** @fileoverview Wakes that failed and are waiting for the next reconnect, one row per session. */
 
 export interface PendingWake {
-  readonly id: string;
   readonly topic: string;
-  /** The message type, which decides whether a missing agent is a failure (`stream.need`). */
-  readonly type: string;
+  /** The first and the newest message whose wake failed. A prompt only says to read the inbox, so one row covers them all. */
+  readonly firstId: string;
+  readonly lastId: string;
+  readonly messages: number;
+  /** True when one of the messages was a `stream.need`, which must reach someone or be reported. */
+  readonly urgent: boolean;
   readonly firstFailureAt: string;
   readonly attempts: number;
   readonly lastError: string;
 }
 
 export interface WakeStore {
-  /** Records a failed attempt: the first one creates the row, later ones add an attempt and keep the first failure time. */
-  fail(wake: { readonly id: string; readonly topic: string; readonly type: string }, at: string, error: string): Promise<void>;
-  remove(id: string): Promise<void>;
+  /** A new message whose wake failed: creates the session's row, or adds the message to it. */
+  keep(wake: { readonly id: string; readonly topic: string; readonly type: string }, at: string, error: string): Promise<void>;
+  /** A retry that failed again: one more attempt, the same messages. */
+  failedAgain(topic: string, error: string): Promise<void>;
+  remove(topic: string): Promise<void>;
   /** Oldest first. */
   list(): Promise<PendingWake[]>;
 }

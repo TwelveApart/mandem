@@ -105,9 +105,10 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
   /** Filled in once Herdr is wired, because the connection that retries wakes is made first. */
   const wake: { dispatcher?: WakeDispatcher } = {};
   const wakes = new Set<Promise<void>>();
-  /** Delivers every kept wake once. Called whenever Herdr becomes connected, and at the start of the service. */
+  let stopping = false;
+  /** Delivers every kept wake once. Called whenever a probe finds Herdr connected, and at the start of the service. */
   const retryWakes = () => {
-    if (!wake.dispatcher) return;
+    if (!wake.dispatcher || stopping) return;
     const retry = wake.dispatcher.retryPending();
     wakes.add(retry);
     void retry.finally(() => wakes.delete(retry));
@@ -117,11 +118,12 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
   const rawRunAsync = herdrOptions?.runAsync ?? (herdrOptions?.run ? async (args: string[]) => herdrOptions.run?.(args) : command?.runAsync);
   const connection = herdrOptions && rawRunAsync ? createHerdrConnection({
     probe: () => probeHerdr(rawRunAsync), now, ...(herdrOptions.probeIntervalMs ? { intervalMs: herdrOptions.probeIntervalMs } : {}), onConnected: retryWakes,
+    onChange: (link) => console.error(`mandem: Herdr is ${link.state}${link.reason ? `: ${link.reason}` : ""}`),
   }) : undefined;
-  /** Every call tells the connection whether Herdr answered, so a Herdr that goes away is seen before the next probe. */
+  /** A call that fails as unavailable asks the connection for a probe at once. Only the probe changes the state. */
   const tracked = rawRun && rawRunAsync && connection ? {
-    run(args: string[]): unknown { try { const out = rawRun(args); connection.note(); return out; } catch (error) { connection.note(error); throw error; } },
-    async runAsync(args: string[], timeoutMs?: number): Promise<unknown> { try { const out = await rawRunAsync(args, timeoutMs); connection.note(); return out; } catch (error) { connection.note(error); throw error; } },
+    run(args: string[]): unknown { try { return rawRun(args); } catch (error) { connection.note(error); throw error; } },
+    async runAsync(args: string[], timeoutMs?: number): Promise<unknown> { try { return await rawRunAsync(args, timeoutMs); } catch (error) { connection.note(error); throw error; } },
   } : undefined;
   let lastHerdrProblem: { message: string; at: string } | undefined;
   // Every listing repeats the same problems, so each is logged when it appears or returns, not on every listing.
@@ -170,15 +172,17 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
       if (!registered) return undefined;
       return { paneId: typeof registered.data?.herdrPaneId === "string" ? registered.data.herdrPaneId : undefined };
     } },
-    messages: { async isAcknowledged(topic, id, session) {
-      const found = (await stores.messageStore.read(topic, String(Number(id) - 1))).find((candidate) => candidate.id === id);
-      return found === undefined || found.ackedBy.includes(session);
+    messages: { async unacknowledgedSince(topic, id, session) {
+      return (await stores.messageStore.read(topic, String(Number(id) - 1))).filter((candidate) => !candidate.ackedBy.includes(session)).length;
     } },
     onFailure(text) {
       wakeFailures++;
       lastWakeError = text;
       console.error(`mandem: Herdr wake failed; message remains in inbox. ${text}`);
     },
+    onProblem: (text) => console.error(`mandem: ${text}`),
+    onPossiblyDelivered: (text) => console.error(`mandem: ${text}`),
+    stopped: () => stopping,
   }) : undefined;
   subscriptions.subscribe(undefined, message => {
     const dispatcher = wake.dispatcher;
@@ -222,7 +226,7 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
             const uncertain = launchRows?.filter((row) => row.state === "uncertain") ?? [];
             const ok = link === undefined || link.state === "connected";
             return Response.json({ ok, herdr: link ? link.state : "disabled", ...(link ? { herdrSince: link.since, ...(link.reason ? { herdrReason: link.reason } : {}) } : {}),
-              pendingWakes: wakesWaiting?.count ?? 0, ...(wakesWaiting?.oldest ? { oldestPendingWake: wakesWaiting.oldest } : {}),
+              pendingWakes: wakesWaiting?.count ?? 0, possiblyDeliveredWakes: wakesWaiting?.possiblyDelivered ?? 0, ...(wakesWaiting?.oldest ? { oldestPendingWake: wakesWaiting.oldest } : {}),
               ...(launchRows ? { launches: { starting: launchRows.filter((row) => row.state === "starting").length, uncertain: uncertain.length,
                 ...(uncertain.length > 0 ? { earliestRelease: uncertain.map((row) => row.deadlineAt).sort()[0] } : {}) } } : {}), wakeFailures, ...(lastHerdrProblem ? { lastHerdrProblem: lastHerdrProblem.message, lastHerdrProblemAt: lastHerdrProblem.at } : {}), ...(slotDispatcher ? { slotFailures, ...(lastSlotError ? { lastSlotError } : {}) } : {}), ...(lastWakeError ? { lastWakeError } : {}) }, { status: ok ? 200 : 503 });
           } catch { return Response.json({ ok: false, error: "SQLite unavailable" }, { status: 503 }); }
@@ -234,6 +238,7 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
   return {
     url: server.url.toString().replace(/\/$/, ""),
     async stop() {
+      stopping = true;
       connection?.stop();
       await server.stop(true);
       await Promise.all(wakes);

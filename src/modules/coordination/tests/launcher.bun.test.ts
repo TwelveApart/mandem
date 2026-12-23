@@ -355,6 +355,20 @@ test("a stale registration whose pane another open launch now holds does not hol
   expect(f.herdr.starts).toHaveLength(2);
 });
 
+test("an open launch row on a pane is no proof that the agent there is the launch's: a hand-started agent in it holds its stream", async () => {
+  for (const name of [undefined, "hand"]) {
+    const f = setup();
+    await f.launcher.launch(request({ session: "old-b", stream: "issue:2", pane: "w5:p1", worktree: "/work/b" }));
+    const agent = f.herdr.agents.find((candidate) => candidate.paneId === "w5:p1");
+    if (agent) { if (name) agent.name = name; else delete agent.name; } // the launched agent ended; a person started another there
+    f.registry.set("hand-a", { session: "hand-a", stream: "issue:1", paneId: "w5:p1" });
+    const refusal = await f.launcher.launch(request({ session: "new-c" })).then(() => "", (error: Error) => error.message);
+    expect(refusal, `agent name ${name ?? "none"}`).toMatch(/session hand-a is registered on stream issue:1 to pane w5:p1, where a live agent/u);
+    expect(refusal).toMatch(/register hand-a again with its correct pane or stream/u);
+    expect(f.herdr.starts).toHaveLength(1);
+  }
+});
+
 test("release refuses a starting launch before it reads Herdr, and moves only from the state it read", async () => {
   const f = setup();
   const deadlineAt = "2026-12-23T00:01:30.000Z";

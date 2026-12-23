@@ -1,6 +1,6 @@
 /** @fileoverview One function maps a pane label to its owner, so two Mandem services on one Herdr server never touch each other's panes. */
 import { describe, expect, it } from "vitest";
-import { consumerName, labelFor, sessionOfLabel } from "../domain/pane-labels";
+import { consumerName, labelFor, parseLabel, sessionOfLabel } from "../domain/pane-labels";
 import { createHerdrPaneIo } from "../infrastructure/herdr-pane";
 import { fakeHerdr } from "./fakes/herdr";
 
@@ -39,5 +39,26 @@ describe("pane labels", () => {
     expect(Object.keys((await alpha.readServer()).owned)).toEqual([]);
     expect(Object.keys((await beta.readServer()).owned)).toEqual(["eng"]);
     expect(Object.keys((await unnamed.readServer()).owned)).toEqual(["legacy"]);
+  });
+});
+
+describe("label owners", () => {
+  it("parses every Mandem label into a consumer and a session, with the unnamed consumer as its own value", () => {
+    expect(parseLabel("mandem:eng")).toEqual({ session: "eng" });
+    expect(parseLabel("mandem[alpha]:eng")).toEqual({ consumer: "alpha", session: "eng" });
+    expect(parseLabel("mandem:[alpha]:eng")).toEqual({ session: "[alpha]:eng" });
+    expect(parseLabel("mandem[Bad Name]:eng")).toBeUndefined();
+    expect(parseLabel("mandem[alpha]eng")).toBeUndefined();
+    expect(parseLabel("user-pane")).toBeUndefined();
+  });
+
+  it("an agent in a pane owned by another consumer is foreign: not listed as ours, but its pane and name are known", async () => {
+    const fake = fakeHerdr([{ paneId: "w2:p1", kind: "codex", status: "idle", name: "eng", label: "mandem[alpha]:eng" }, { paneId: "w1:p1", kind: "codex", status: "idle", name: "mine", label: "mandem:mine" }]);
+    const unnamed = await createHerdrPaneIo({ run: fake.run }).readServer();
+    expect(unnamed.agents.map((agent) => agent.paneId)).toEqual(["w1:p1"]);
+    expect(unnamed.foreign).toEqual([{ paneId: "w2:p1", consumer: "alpha", name: "eng" }]);
+    const alpha = await createHerdrPaneIo({ run: fake.run, consumer: "alpha" }).readServer();
+    expect(alpha.agents.map((agent) => agent.paneId)).toEqual(["w2:p1"]);
+    expect(alpha.foreign).toEqual([{ paneId: "w1:p1", name: "mine" }]);
   });
 });

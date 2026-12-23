@@ -80,7 +80,7 @@ test("a four-second Herdr wake does not delay the send receipt or other requests
   const { writeFileSync, existsSync } = await import("node:fs");
   const dir = mkdtempSync(join(tmpdir(), "mandem-slow-wake-"));
   const marker = join(dir,"wake-started");
-  writeFileSync(join(dir,"herdr"), `#!/bin/sh\n[ "$1" = status ] && { printf '%s' '{"running":true,"compatible":true}'; exit 0; }\ntouch '${marker}'\nsleep 4\nprintf '%s' '{"result":{"type":"agent_prompted"}}'\n`, {mode:0o755});
+  writeFileSync(join(dir,"herdr"), `#!/bin/sh\n[ "$1" = status ] && { printf '%s' '{"running":true,"compatible":true}'; exit 0; }\n[ "$1 $2" = "agent list" ] && { printf '%s' '{"result":{"agents":[]}}'; exit 0; }\ntouch '${marker}'\nsleep 4\nprintf '%s' '{"result":{"type":"agent_prompted"}}'\n`, {mode:0o755});
   const server = Bun.spawn(["bun","src/cli/main.ts","serve","--db",join(dir,"coord.sqlite"),"--port","0"], {
     env:{...process.env,PATH:`${dir}:${process.env.PATH}`,HERDR_BIN_PATH:join(dir,"herdr"),HERDR_PANE_ID:"w1:p1"},stdout:"pipe",stderr:"pipe"});
   const reader = server.stdout.getReader();
