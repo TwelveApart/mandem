@@ -57,8 +57,12 @@ export function startCoordinationServer(options: CoordinationServerOptions = {})
   const subscriptions = createSubscriptions();
   const herdrOptions = options.herdr === false ? undefined : options.herdr ?? (
     process.env.HERDR_ENV === "1" ? { ...(process.env.HERDR_PANE_ID ? { parentPaneId: process.env.HERDR_PANE_ID } : {}) } : undefined);
-  let lastHerdrProblem: string | undefined;
-  const paneIo = herdrOptions ? createHerdrPaneIo({ ...herdrOptions, onProblem: message => { lastHerdrProblem = message; console.error(`mandem: ${message}`); } }) : undefined;
+  let lastHerdrProblem: { message: string; at: string } | undefined;
+  const paneIo = herdrOptions ? createHerdrPaneIo({ ...herdrOptions, onProblem: message => {
+    // Every listing repeats the same problem, so log only when it changes. The time is when it was last seen.
+    if (lastHerdrProblem?.message !== message) console.error(`mandem: ${message}`);
+    lastHerdrProblem = { message, at: (options.now?.() ?? new Date()).toISOString() };
+  } }) : undefined;
   const paneQueue = paneIo ? createPaneQueue(paneIo) : undefined;
   let wakeFailures = 0;
   let lastWakeError: string | undefined;
@@ -73,7 +77,7 @@ export function startCoordinationServer(options: CoordinationServerOptions = {})
         const registered = await stores.sessionStore.get(session);
         const registeredPane = typeof registered?.data?.herdrPaneId === "string" ? registered.data.herdrPaneId : undefined;
         const server = await paneIo.readServer();
-        const route = wakeRoute({ session, registered: registered !== undefined, ...(registeredPane ? { paneId: registeredPane } : {}), ...server });
+        const route = wakeRoute({ session, registered: registered !== undefined, urgent: message.type === "stream.need", ...(registeredPane ? { paneId: registeredPane } : {}), ...server });
         if (route.kind === "wake") await paneIo.wake(route.paneId, message.topic, message.id);
         else if (route.kind === "fail") throw new Error(route.reason);
       } catch (error) {
@@ -92,7 +96,7 @@ export function startCoordinationServer(options: CoordinationServerOptions = {})
   const streamMonitor = createStreamMonitor({ sessions: {
     async list() { return (await stores.sessionStore.list()).map(parseStreamSession); },
     async get(session) { const value = await stores.sessionStore.get(session); return value ? parseStreamSession(value) : undefined; },
-  }, store: stores.streamStore, subscriptions, activity: paneIo ? { read: () => paneIo.readActivity() } : undefined, now: options.now, onStop: slotDispatcher ? async () => {
+  }, store: stores.streamStore, subscriptions, activity: paneIo ? { read: () => paneIo.readServer() } : undefined, now: options.now, onStop: slotDispatcher ? async () => {
     const check = (async () => { try { await slotDispatcher.check(); } catch (error) { slotFailures++; lastSlotError = error instanceof Error ? error.message : String(error); console.error(`mandem: stop persisted but slot refill failed: ${lastSlotError}`); } })();
     slotChecks.add(check); void check.finally(() => slotChecks.delete(check));
   } : undefined });
@@ -107,7 +111,7 @@ export function startCoordinationServer(options: CoordinationServerOptions = {})
         if (new URL(request.url).pathname === "/health" && request.method === "GET") {
           try {
             await stores.sessionStore.list();
-            return Response.json({ ok: true, herdr: Boolean(paneIo), wakeFailures, ...(lastHerdrProblem ? { lastHerdrProblem } : {}), ...(slotDispatcher ? { slotFailures, ...(lastSlotError ? { lastSlotError } : {}) } : {}), ...(lastWakeError ? { lastWakeError } : {}) });
+            return Response.json({ ok: true, herdr: Boolean(paneIo), wakeFailures, ...(lastHerdrProblem ? { lastHerdrProblem: lastHerdrProblem.message, lastHerdrProblemAt: lastHerdrProblem.at } : {}), ...(slotDispatcher ? { slotFailures, ...(lastSlotError ? { lastSlotError } : {}) } : {}), ...(lastWakeError ? { lastWakeError } : {}) });
           } catch { return Response.json({ ok: false, error: "SQLite unavailable" }, { status: 503 }); }
         }
         return handler(request);

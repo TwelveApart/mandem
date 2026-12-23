@@ -90,7 +90,31 @@ test("a blank owned label on an unrelated pane does not stop a wake, and is repo
   await f.settle(() => f.herdr.prompts.length === 1);
   expect(f.herdr.prompts).toHaveLength(1);
   expect((await f.health()).wakeFailures).toBe(0);
-  expect(String((await f.health()).lastHerdrProblem)).toContain("blank");
+  const health = await f.health();
+  expect(String(health.lastHerdrProblem)).toContain("blank");
+  expect(String(health.lastHerdrProblemAt)).toMatch(/^\d{4}-\d\d-\d\dT/u);
+});
+
+test("a registered session that only polls, with no pane and no live agent, is no wake failure; a stream.need is", async () => {
+  const f = service([]);
+  await f.post("/sessions/register", { session: "poller", role: "engineer" });
+  await f.send("poller");
+  await f.settle(() => false);
+  expect((await f.health()).wakeFailures).toBe(0);
+  await f.send("poller", "stream.need");
+  await f.settle(() => (f.herdr.calls.length > 99));
+  expect((await f.health()).wakeFailures).toBe(1);
+});
+
+test("a label shared by two owned panes is ambiguous for its session, for wakes and for stall checks, whatever an unowned agent is named", async () => {
+  const f = service([builder("w3:p1", "eng", "claude")], [{ paneId: "w8:p1", label: "mandem:eng" }, { paneId: "w9:p1", label: "mandem:eng" }]);
+  await f.post("/sessions/register", { session: "eng", role: "engineer", data: { stream: "issue:1", ownerRole: "orchestrator" } });
+  await f.send("eng");
+  await f.settle(() => false);
+  expect(f.herdr.prompts).toEqual([]);
+  expect((await f.health()).wakeFailures).toBe(1);
+  expect(String((await f.health()).lastWakeError)).toContain("mandem:eng");
+  expect(JSON.stringify(await stalls(f))).toContain("ambiguous");
 });
 
 test("a message to a name nobody registered never prompts a live agent that merely has that name", async () => {

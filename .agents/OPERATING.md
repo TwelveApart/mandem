@@ -167,6 +167,8 @@ A pull request merges only after a fresh session reviews its exact head and find
 be fixed. The reviewer did not write or revise the change and receives no conversation from its
 author. An author never reviews its own pull request. A review is clean when it has no must-fix
 finding. The author fixes the other findings, or files each as a separate issue, before the merge.
+A review covers the full diff against `main`; after a retarget, get a fresh review even if the head
+is the same.
 
 The verdict is a GitHub commit status named `independent-review` on the reviewed head. The
 orchestrating agent records it with:

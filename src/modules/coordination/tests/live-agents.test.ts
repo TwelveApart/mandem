@@ -32,12 +32,19 @@ describe("matching a session to a live agent", () => {
     expect(matchLiveAgent([agent("w1:p1", "x")], { session: "x", paneId: "w9:p9" })).toEqual({ kind: "missing" });
     expect(matchLiveAgent([agent("w1:p1", "x"), agent("w2:p1", "x")], { session: "x" })).toEqual({ kind: "ambiguous" });
   });
+
+  it("is ambiguous when two owned panes share the session's label, even if only one agent has the name", () => {
+    const agents = [agent("w3:p1", "eng")];
+    const owned = { eng: ["w8:p1", "w9:p1"] };
+    expect(matchLiveAgent(agents, { session: "eng" }, owned)).toEqual({ kind: "ambiguous", duplicateLabel: "eng" });
+    expect(matchLiveAgent(agents, { session: "eng", paneId: "w3:p1" }, owned)).toMatchObject({ kind: "found" });
+  });
 });
 
 describe("where a wake goes", () => {
   const agents = [agent("w1:p1", "eng"), agent("w2:p1", "personal"), agent("w3:p1", "owned-agent"), agent("w3:p2")];
-  const route = (input: { session: string; registered?: boolean; paneId?: string; owned?: Record<string, string[]>; agents?: LiveAgent[] }) =>
-    wakeRoute({ session: input.session, registered: input.registered ?? false, ...(input.paneId ? { paneId: input.paneId } : {}), agents: input.agents ?? agents, owned: input.owned ?? {} });
+  const route = (input: { session: string; registered?: boolean; urgent?: boolean; paneId?: string; owned?: Record<string, string[]>; agents?: LiveAgent[] }) =>
+    wakeRoute({ session: input.session, registered: input.registered ?? false, urgent: input.urgent ?? false, ...(input.paneId ? { paneId: input.paneId } : {}), agents: input.agents ?? agents, owned: input.owned ?? {} });
 
   it("registered with a pane: wakes that pane's agent whatever its name, and fails when the pane is not live", () => {
     expect(route({ session: "eng", registered: true, paneId: "w1:p1" })).toEqual({ kind: "wake", paneId: "w1:p1" });
@@ -47,9 +54,20 @@ describe("where a wake goes", () => {
 
   it("registered without a pane: wakes the one live agent with that name, and fails on none or two", () => {
     expect(route({ session: "eng", registered: true })).toEqual({ kind: "wake", paneId: "w1:p1" });
-    expect(route({ session: "ghost", registered: true })).toMatchObject({ kind: "fail", reason: expect.stringContaining("No live Herdr agent has the name") });
+    expect(route({ session: "ghost", registered: true, urgent: true })).toMatchObject({ kind: "fail", reason: expect.stringContaining("No live Herdr agent has the name") });
     const twins = [agent("w1:p1", "eng"), agent("w2:p1", "eng")];
     expect(route({ session: "eng", registered: true, agents: twins })).toMatchObject({ kind: "fail", reason: expect.stringContaining("More than one") });
+  });
+
+  it("registered without a pane and without a live agent: an ordinary message wakes nobody and is not a failure", () => {
+    expect(route({ session: "poller", registered: true })).toEqual({ kind: "none" });
+    expect(route({ session: "poller", registered: true, urgent: true })).toMatchObject({ kind: "fail" });
+  });
+
+  it("a shared owned label is ambiguous for the session, names the label, and beats a live agent with that name", () => {
+    const owned = { eng: ["w8:p1", "w9:p1"] };
+    const result = route({ session: "eng", registered: true, owned, agents: [agent("w3:p1", "eng")] });
+    expect(result).toMatchObject({ kind: "fail", reason: expect.stringContaining("mandem:eng") });
   });
 
   it("owned label only: wakes the agent in the labelled pane, fails when it has exited or the label is shared, and ignores agent names", () => {

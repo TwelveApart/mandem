@@ -70,7 +70,7 @@ describe("Herdr in every workspace", () => {
   it("reads agents of every workspace, whatever the agent kind or state, and prefers an owned label as the name", async () => {
     const fake = world();
     const io = createHerdrPaneIo({ run: fake.run, runAsync: fake.runAsync });
-    expect(await io.readActivity()).toEqual([
+    expect((await io.readServer()).agents).toEqual([
       { paneId: "w3J:p1", name: "builder-a", state: { kind: "working" } },
       { paneId: "w3K:p2", name: "builder-b", state: { kind: "working" } },
       { paneId: "w3M:p2", name: "builder-c", state: { kind: "blocked" } },

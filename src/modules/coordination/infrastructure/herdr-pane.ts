@@ -3,6 +3,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { parseLiveAgent } from "../domain/stream-values";
 import type { LiveAgent } from "../domain/streams";
+import type { LiveServer } from "../domain/live-agents";
 import type { PaneQueueIo } from "../application/ports/pane-queue";
 
 interface HerdrOptions {
@@ -14,12 +15,7 @@ interface HerdrOptions {
   onProblem?: (message: string) => void;
 }
 
-/** Everything Mandem reads from one Herdr server: live agents, and owned panes by label. */
-export interface HerdrServer {
-  readonly agents: LiveAgent[];
-  /** Panes labelled `mandem:LABEL`. More than one pane for a label means that label is ambiguous. */
-  readonly owned: Record<string, string[]>;
-}
+
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -40,8 +36,7 @@ async function runHerdrAsync(args: string[]): Promise<unknown> {
 
 export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
   wake(paneId: string, topic: string, id: string): Promise<void>;
-  readServer(): Promise<HerdrServer>;
-  readActivity(): Promise<LiveAgent[]>;
+  readServer(): Promise<LiveServer>;
 } {
   const run = options.run ?? runHerdr;
   const runAsync = options.runAsync ?? (options.run ? async (args: string[]) => options.run!(args) : runHerdrAsync);
@@ -93,9 +88,6 @@ export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
         }
       }
       return { agents, owned };
-    },
-    async readActivity() {
-      return (await this.readServer()).agents;
     },
     async launchPane(request) {
       const parentPaneId = options.parentPaneId;

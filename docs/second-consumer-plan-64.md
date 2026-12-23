@@ -36,8 +36,9 @@ pane commands. Nothing was prompted, renamed, closed or moved.
 - **One wake rule, `wakeRoute`, with four cases.** (1) Registered with a pane: the agent in that pane.
   (2) Registered without a pane: the one live agent named like the session. (3) Not registered, with
   an owned pane: the agent in that pane. (4) Not registered, no owned pane: nobody; a live agent that
-  merely has the name is never prompted. None or two matches in cases 1 to 3 fail the wake and are
-  counted in `/health`. Entries that the case does not name cannot change the answer.
+  merely has the name is never prompted. Two matches, or two owned panes with the session's label,
+  fail the wake. None fails it only for a `stream.need`, a stale registered pane, or an owned pane that
+  lost its agent; a session that only polls its inbox is not failing. Failures count in `/health`. Entries that the case does not name cannot change the answer.
 - **A registered pane is trusted, and that is a risk.** The wake prompts whichever agent is in the
   registered pane, even if its name is not the session's. Herdr never reuses a pane ID, so a stale ID
   fails. But a person can start another agent in a live pane, and the wake then prompts it. The stream
@@ -45,8 +46,9 @@ pane commands. Nothing was prompted, renamed, closed or moved.
   depend on a name that an unnamed agent does not have.
 - **A bad entry is skipped, not fatal.** A pane or agent record that cannot be read, or a blank
   `mandem:` label, is skipped and reported (`lastHerdrProblem` in `/health`). A label that two panes
-  share is ambiguous only for that label: launching or killing it fails, a wake to a session that
-  uses it fails, and everything else works.
+  share is ambiguous only for that label: launching or killing it fails, and a wake or stall check for
+  a session without a registered pane that uses it fails or reports ambiguous. Everything else works.
+  `/health` shows the last problem and when it was last seen; it is logged when it changes.
 - **Ownership is the label.** Mandem owns a pane only when its label starts with `mandem:`, in any
   workspace. `kill` closes only owned panes. A duplicate owned label across workspaces is ambiguous for that label only.
 - **No dependence on the service's own pane or workspace.** The adapter takes no workspace. Its parent
