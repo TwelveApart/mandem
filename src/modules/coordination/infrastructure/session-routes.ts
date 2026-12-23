@@ -46,6 +46,17 @@ function logRegisterEnd(
   console.log(`${LOG_PREFIX}: ${marker} POST /sessions/register ${detail} (${elapsedMs}ms)`);
 }
 
+/**
+ * Validates a registration and, when it names a stream, starts a new assignment for it. Throws when the
+ * registration cannot be accepted. The registration route and a confirmed launch both use it.
+ */
+export function prepareRegistration(session: string, role: string, data: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (data?.stream === undefined) return data;
+  const prepared = { ...data, streamAssignment: randomUUID() };
+  parseStreamSession({ session, role, data: prepared });
+  return prepared;
+}
+
 /** Options `session-routes.ts` needs from the composition root — a subset of
  *  `CoordServiceHandlerOptions`. */
 export interface SessionRouteOptions {
@@ -113,15 +124,10 @@ export async function handleSessionRoutes(
       );
       return Response.json({ error: "missing required 'role' string field" }, { status: 400 });
     }
-    const data =
-      isRecord(body) && isRecord(body.data) ? (body.data as Record<string, unknown>) : undefined;
-
-    if (data?.stream !== undefined) {
-      try {
-        data.streamAssignment = randomUUID();
-        parseStreamSession({ session, role, data });
-      } catch (error) { return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 400 }); }
-    }
+    let data: Record<string, unknown> | undefined;
+    try {
+      data = prepareRegistration(session, role, isRecord(body) && isRecord(body.data) ? (body.data as Record<string, unknown>) : undefined);
+    } catch (error) { return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 400 }); }
     await opts.sessionStore.register({ session, role, ...(data ? { data } : {}) });
     logRegisterEnd({ ok: true, session }, Date.now() - requestStart);
     return Response.json({ ok: true });

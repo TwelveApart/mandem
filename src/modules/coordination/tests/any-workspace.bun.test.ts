@@ -10,9 +10,9 @@ import { fakeHerdr, type FakeAgent } from "./fakes/herdr";
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0)) await close(); });
 
-function service(agents: readonly FakeAgent[], plain: readonly { paneId: string; label?: string }[] = []) {
+function service(agents: readonly FakeAgent[], plain: readonly { paneId: string; label?: string }[] = [], malformed: { agents?: readonly unknown[] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "mandem-any-workspace-"));
-  const herdr = fakeHerdr(agents, plain);
+  const herdr = fakeHerdr(agents, plain, malformed);
   const server = startCoordinationServer({ databasePath: join(dir, "coord.sqlite"), port: 0, herdr: { run: herdr.run, runAsync: herdr.runAsync } });
   cleanup.push(async () => { await server.stop(); rmSync(dir, { recursive: true, force: true }); });
   const post = (path: string, body: unknown) => fetch(server.url + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -117,6 +117,26 @@ test("a label shared by two owned panes is ambiguous for its session, for wakes 
   expect(JSON.stringify(await stalls(f))).toContain("ambiguous");
 });
 
+test("two bad entries are logged once while they stay the same, however many listings read them", async () => {
+  const f = service([builder("w1:p1", "eng", "claude"), { ...builder("w5:p1", "a", "claude"), label: "mandem: " }, { ...builder("w6:p1", "b", "claude"), label: "mandem:  " }]);
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+  try {
+    for (let check = 0; check < 5; check++) await stalls(f);
+  } finally { console.error = original; }
+  expect(lines.filter((line) => line.includes("blank"))).toHaveLength(2);
+  expect(String((await f.health()).lastHerdrProblem)).toContain("blank");
+});
+
+test("a registered pane is judged by its pane: a shared label does not turn its stall check into an identity mismatch", async () => {
+  const f = service([{ ...builder("w8:p1", "provider-a", "claude"), label: "mandem:eng" }, { ...builder("w9:p1", "provider-b", "codex"), label: "mandem:eng" }]);
+  await f.post("/sessions/register", { session: "eng", role: "engineer", data: { herdrPaneId: "w8:p1", stream: "issue:1", ownerRole: "orchestrator" } });
+  const report = JSON.stringify(await stalls(f));
+  expect(report).not.toContain("identity-mismatch");
+  expect(report).not.toContain("mismatch");
+});
+
 test("a message to a name nobody registered never prompts a live agent that merely has that name", async () => {
   const f = service([builder("w4:p1", "personal", "claude")]);
   await f.send("personal");
@@ -147,4 +167,20 @@ test("failed wakes are never silent: an ambiguous name, and an owned pane whose 
   expect((await f.health()).wakeFailures).toBe(2);
   expect(String((await f.health()).lastWakeError)).toContain("has no live agent");
   expect(f.herdr.prompts).toEqual([]);
+});
+
+test("problems are logged when they appear, again when one clears and returns, and not on every mixed listing of panes and agents", async () => {
+  const f = service([builder("w1:p1", "eng", "claude"), { ...builder("w5:p1", "a", "claude"), label: "mandem: " }], [], { agents: [{ pane_id: "w6:p1" }] });
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+  try {
+    // The sessions listing reads panes only. A stall check reads panes and agents. Both see the same bad pane.
+    for (let round = 0; round < 5; round++) {
+      await fetch(f.server.url + "/sessions");
+      await stalls(f);
+    }
+  } finally { console.error = original; }
+  expect(lines.filter((line) => line.includes("blank"))).toHaveLength(1);
+  expect(lines.filter((line) => line.includes("agent record"))).toHaveLength(1);
 });

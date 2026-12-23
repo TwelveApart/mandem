@@ -6,6 +6,11 @@ export interface LiveServer {
   readonly agents: readonly LiveAgent[];
   /** Panes labelled `mandem:LABEL`. More than one pane for a label means that label is shared. */
   readonly owned: Readonly<Record<string, readonly string[]>>;
+  /**
+   * Records in the listing that could not be read and were skipped, one message each. Wakes ignore them. A launch or a
+   * release must not, because a skipped record could be the agent that decides the answer. Absent means none.
+   */
+  readonly unreadable?: readonly string[];
 }
 
 export type AgentMatch =

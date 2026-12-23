@@ -4,32 +4,48 @@ export interface FakeAgent {
   /** Herdr's workspace-qualified pane ID, for example `w3J:p4`. */
   readonly paneId: string;
   readonly kind: "claude" | "codex";
-  readonly status: "idle" | "working" | "done" | "blocked" | "unknown";
+  status: "idle" | "working" | "done" | "blocked" | "unknown";
   /** The unique live agent name, absent when the agent was never named. */
-  readonly name?: string;
+  name?: string;
   /** The pane label, present only after `herdr pane rename`. */
   label?: string;
+  /** The pane's folder. Defaults to /work. */
+  cwd?: string;
 }
+
+/**
+ * What `herdr agent start` does next. `timeout-after-start` is what #766 recorded: the agent starts and works,
+ * Herdr reports a timeout, and the agent has lost its name. `fails` starts nothing.
+ */
+export type StartBehavior = "ok" | "timeout-after-start" | "fails" | "blocked";
 
 export interface FakeHerdr {
   readonly calls: string[][];
   readonly prompts: { readonly target: string; readonly text: string }[];
   readonly closed: string[];
+  /** Every `agent start`, as the name, kind, pane and the arguments after `--`. */
+  readonly starts: { readonly name: string; readonly kind: string; readonly pane: string; readonly args: readonly string[]; readonly timeout: string | undefined }[];
+  /** Panes at a shell prompt whose agent can be started, and what the next start does. */
+  setStart(behavior: StartBehavior): void;
+  /** Puts an agent into the fake, as a person opening one in a pane would. */
+  addAgent(agent: FakeAgent): void;
+  /** The live agents, for assertions. */
+  readonly agents: readonly FakeAgent[];
   readonly run: (args: string[]) => unknown;
   readonly runAsync: (args: string[]) => Promise<unknown>;
 }
 
 const workspaceOf = (paneId: string): string => paneId.split(":")[0] ?? paneId;
 
-function paneRecord(agent: FakeAgent | { readonly paneId: string; readonly label?: string }): Record<string, unknown> {
+function paneRecord(agent: FakeAgent | { readonly paneId: string; readonly label?: string; readonly cwd?: string }): Record<string, unknown> {
   const withAgent = "kind" in agent;
   const workspace = workspaceOf(agent.paneId);
   return {
     ...(withAgent ? { agent: agent.kind, agent_session: { agent: agent.kind, kind: "id", source: `herdr:${agent.kind}`, value: `session-${agent.paneId}` } } : {}),
     agent_status: withAgent ? agent.status : "unknown",
-    cwd: "/work",
+    cwd: agent.cwd ?? "/work",
     focused: false,
-    foreground_cwd: "/work",
+    foreground_cwd: agent.cwd ?? "/work",
     pane_id: agent.paneId,
     revision: 1,
     scroll: { max_offset_from_bottom: 0, offset_from_bottom: 0, viewport_rows: 23 },
@@ -67,7 +83,7 @@ function agentRecord(agent: FakeAgent): Record<string, unknown> {
  */
 export function fakeHerdr(
   agents: readonly FakeAgent[],
-  plainPanes: readonly { readonly paneId: string; label?: string }[] = [],
+  plainPanes: readonly { readonly paneId: string; label?: string; cwd?: string }[] = [],
   /** Records that real Herdr should never send, to prove one bad entry cannot break unrelated work. */
   malformed: { readonly panes?: readonly unknown[]; readonly agents?: readonly unknown[] } = {},
 ): FakeHerdr {
@@ -76,6 +92,8 @@ export function fakeHerdr(
   const calls: string[][] = [];
   const prompts: { target: string; text: string }[] = [];
   const closed: string[] = [];
+  const starts: FakeHerdr["starts"][number][] = [];
+  let startBehavior: StartBehavior = "ok";
   let nextPane = 100;
   const workspaceFilter = (args: string[]): string | undefined => args[args.indexOf("--workspace") + 1];
 
@@ -90,6 +108,31 @@ export function fakeHerdr(
     if (group === "agent" && command === "list") {
       const only = args.includes("--workspace") ? workspaceFilter(args) : undefined;
       return { id: "cli:agent:list", result: { type: "agent_list", agents: [...live.filter((agent) => only === undefined || workspaceOf(agent.paneId) === only).map(agentRecord), ...(malformed.agents ?? [])] } };
+    }
+    if (group === "agent" && command === "start") {
+      const pane = args[args.indexOf("--pane") + 1] ?? "";
+      const kind = args[args.indexOf("--kind") + 1] ?? "";
+      const timeoutAt = args.indexOf("--timeout");
+      const rest = args.indexOf("--") < 0 ? [] : args.slice(args.indexOf("--") + 1);
+      starts.push({ name: target ?? "", kind, pane, args: rest, timeout: timeoutAt < 0 ? undefined : args[timeoutAt + 1] });
+      if (startBehavior === "fails") throw new Error("agent_start_failed: the pane is not at a shell prompt");
+      if (live.some((agent) => agent.paneId === pane)) throw new Error("agent_start_failed: the pane already has an agent");
+      const plainIndex = plain.findIndex((candidate) => candidate.paneId === pane);
+      const plainPane = plain[plainIndex];
+      if (plainIndex >= 0) plain.splice(plainIndex, 1);
+      const lost = startBehavior === "timeout-after-start";
+      const blocked = startBehavior === "blocked";
+      const folder = plainIndex >= 0 ? plainPane?.cwd : undefined;
+      live.push({ paneId: pane, kind: kind === "claude" ? "claude" : "codex", status: blocked ? "blocked" : "idle", ...(folder ? { cwd: folder } : {}), ...(lost ? {} : { name: target ?? "" }) });
+      if (lost) throw new Error("agent_start_timeout: the agent was not ready within the time allowed");
+      if (blocked) throw new Error("agent_not_ready: the agent is waiting for an answer in its pane");
+      return { id: "cli:agent:start", result: { type: "agent_started" } };
+    }
+    if (group === "agent" && command === "rename") {
+      const found = live.find((agent) => agent.paneId === target || agent.name === target);
+      if (!found) throw new Error(`agent_not_found: ${target}`);
+      found.name = value;
+      return { id: "cli:agent:rename", result: { type: "agent_renamed" } };
     }
     if (group === "agent" && command === "prompt") {
       const found = live.find((agent) => agent.paneId === target || agent.name === target);
@@ -119,5 +162,7 @@ export function fakeHerdr(
     if (group === "pane" && command === "run") return { id: "cli:pane:run", result: { type: "pane_run" } };
     throw new Error(`Unexpected Herdr command ${args.join(" ")}`);
   };
-  return { calls, prompts, closed, run, runAsync: async (args) => run(args) };
+  return { calls, prompts, closed, starts, setStart: (behavior) => { startBehavior = behavior; },
+    addAgent: (agent) => { const index = plain.findIndex((candidate) => candidate.paneId === agent.paneId); if (index >= 0) plain.splice(index, 1); live.push(agent); },
+    get agents() { return live; }, run, runAsync: async (args) => run(args) };
 }
