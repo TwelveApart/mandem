@@ -253,76 +253,89 @@ Nothing was started, stopped or changed. The one real server was untouched.
    check and the wake rule all go through one function that maps a label to its owner. Agent names are
    unique on a Herdr server, so two consumers must not give two agents one session name; a consumer
    prefixes its names, and a launch already refuses a name a live agent has.
-7. **Install, update, remove, with one command.** `mandem service install|update|remove|status|rollback
-   --consumer NAME`. Each first prints what it will do: the files it writes, the unit text, the commands
-   it runs, and the backup it takes. It changes nothing until it is run again with `--apply`.
-   - `install --from DIR --port N`: copies `mandem-server` and `mandem` from a built `dist` folder to
-     `$XDG_DATA_HOME/mandem/versions/<version>-<commit>/` with a `SHA256SUMS` and a `COMMIT` file, links
-     `current` to it, writes `~/.config/systemd/user/mandem-NAME.service`, runs `systemctl --user
-     daemon-reload` and `enable --now`. Running it again with the same input changes nothing.
-   - The unit: `ExecStart` is an absolute path through `current`; `Restart=on-failure`, `RestartSec=2`;
-     `Environment` carries the Herdr command and socket; `WantedBy=default.target`; `UMask=0077`; logs go
-     to the journal, which the operator reads with `journalctl --user -u mandem-NAME`. Install prints that
-     command and warns if the journal is not persistent.
-   - Boot without a login needs `loginctl enable-linger`. The installer checks `Linger=` and prints the
-     command if it is `no`; it does not change it.
-   - `update --from DIR`: takes an SQLite backup first, with `VACUUM INTO`, which is safe while the service
-     runs, to `.../consumers/NAME/backups/coordination-<UTC time>-<old version>.sqlite`; installs the new
-     version beside the old; moves `current`; restarts; and waits for `/health`. If health does not come
-     back `ok` in 30 seconds it moves `current` back and says so.
-   - `rollback`: moves `current` to the previous version and restarts. It restores no data by itself,
-     since a newer schema may already have run. It prints the exact commands to restore the backup it
-     names: stop the unit, copy the file, start the unit.
-   - `remove`: stops and disables the unit, deletes the unit file and the `current` link. It keeps the
-     database, backups and versions and says where they are. `--delete-data` removes them and names each
-     path first.
+7. **Install, update, remove and status, with one command (pull request 4b).** `mandem service
+   install|update|remove|status --consumer NAME`. `install`, `update` and `remove` first print what they will
+   do (the files they write, the unit text, the commands they run, and the backup they take) and change
+   nothing until they are run again with `--apply`. `status` only reads. This is the smaller version: rollback
+   by command, `remove --delete-data` and the backup comparison are #63's (rule 9).
+   - `install --from DIR --port N [--launch-config FILE | --no-launch] [--herdr-command PATH]
+     [--herdr-socket PATH]`: copies `mandem` and `mandem-server` from a built `dist` folder to
+     `$XDG_DATA_HOME/mandem/versions/<version>-<hash>/`, where `<version>` is what `mandem-server --version`
+     prints and `<hash>` is the first 12 hex digits of the SHA-256 of the `mandem-server` copy, with a
+     `SHA256SUMS` file. The same input gives the same folder, so a second `install` changes nothing. It links
+     `current` to the folder, writes `~/.config/systemd/user/mandem-NAME.service`, runs `systemctl --user
+     daemon-reload` and `enable --now`. Mandem verifies no download: the folder is built locally.
+   - The unit: `ExecStart` is the absolute path `.../current/mandem-server serve --consumer NAME --port N
+     --herdr-command PATH [--herdr-socket PATH] [--launch-config FILE]`; `Restart=on-failure`, `RestartSec=5`
+     (longer than the lock's one-second retry, so a refused claim never spins); `WantedBy=default.target`;
+     `UMask=0077`; logs go to the journal (`journalctl --user -u mandem-NAME`, printed by `install`). The
+     Herdr command is found at install time from `--herdr-command`, then `HERDR_BIN_PATH`, then `PATH`, and
+     written as an absolute path, because a unit's `PATH` does not hold it. When none is found, `install`
+     stops and says to pass `--herdr-command` or `--no-herdr`.
+   - Boot without a login needs `loginctl enable-linger`. `install` and `status` read `Linger=` and print the
+     command if it is `no`; they do not change it.
+   - `update --from DIR`, in this order, each step printed in the plan:
+     1. Refuse while a launch is `starting`, unless `--force` (rule 8).
+     2. Take an SQLite backup with `VACUUM INTO`, which is safe while the service runs, to
+        `$XDG_STATE_HOME/mandem/consumers/NAME/backups/coordination-<UTC time>-<old version>.sqlite`, and
+        record a digest of the database's schema (`sqlite_master`). The `DATABASE.owner` file is never copied.
+     3. Validate the launch file again with the service's own loader.
+     4. Install the new version beside the old, move `current` to it (replacing the link in one rename), and
+        restart the unit.
+     5. Wait up to 30 seconds for the service to answer `/health` with its database working. The service is
+        ready when `/health` answers and has no `error` field. A Herdr that is away is not a reason to roll
+        back: the update then succeeds and warns that Herdr is away. Waiting for `ok: true` would put a
+        good version back whenever Herdr was down.
+     6. If the service does not become ready, put the previous version back by itself: move `current` back,
+        restart, wait for health again, exit non-zero and say what happened. The message always names the
+        backup and prints the exact commands to restore it by hand (stop the unit, copy the backup over the
+        database, delete the `-wal` and `-shm` files beside it, start the unit). It says whether the
+        database schema changed while the new version ran, by comparing the digest: if it did, the older
+        version may not read the database and the restore is needed; if not, the older version is running
+        on a database it can read, and the restore is only for undoing data changes. Restoring a backup
+        loses what was written after it, and the message says so. If the old version does not come back
+        either, it says that too and leaves the unit stopped.
+   - `remove`: refuses while a launch is `starting` unless `--force`, then stops and disables the unit and
+     deletes the unit file and the `current` link. It keeps the database, backups, versions and config, and
+     prints where they are. Deleting data is the operator's own `rm`, and #63 may add a command for it.
+   - `status`: prints whether the unit is active, the version `current` names, the health answer (`ok`,
+     `herdr` state and reason, pending wakes, launch counts and `earliestRelease`), the `Linger=` value, and the
+     journal command. It reads, writes nothing and works when the service is down.
+   - The service manager sits behind one interface (write and remove the unit, reload, enable, disable,
+     start, restart, stop, ask active, ask linger) with one systemd implementation and one test fake.
    - Not Linux: every `service` command stops with a clear message. See macOS below.
-8. **Launches, profiles and the database lock across a restart.** Part 3 gave a launching service three
-   things that the unit and the installer must keep true: a lock, profiles, and start deadlines.
+8. **Launches, profiles and the database lock in the installer (pull request 4b).** Part 3 gave a launching
+   service a lock, profiles and start deadlines. The service already keeps them true across a restart
+   (4a: a restart settles `starting` rows and keeps each stored deadline; `recover` and `release` fail while
+   Herdr is away; `/health` counts launches). The installer must not break them:
    - *The lock.* A service takes `DATABASE.owner` when it has a launch configuration, so every service that
-     starts agents must have one. The unit of a launching service always passes `--launch-config`.
-     `install` takes `--launch-config FILE`, validates it with the service's own loader, copies it to
-     `$XDG_CONFIG_HOME/mandem/consumers/NAME/launch.json`, and prints each profile's name and kind. An
-     unreadable or invalid file stops the install. `--no-launch` installs a service that never starts agents:
-     `POST /launches` answers 503 and it takes no lock. `install` also reads the other `mandem-*.service`
-     units and refuses a database that another unit already names. Systemd restarts are safe because the
-     lock dies with the old process. A new process that cannot get the lock retries for about a second and then
-     exits, so the unit sets `RestartSec` longer than that and `Restart=on-failure`, and a refused claim
-     never spins. The lock is on the database's real path, so `install` compares real paths when it checks
-     other units. `DATABASE.owner` is never copied by a backup, never restored, and never deleted while the
-     unit runs; `remove --delete-data` names it with the database and deletes it only after stopping the unit.
-     The older pane launch (`POST /panes/launch`) is not a launch row and is not covered by the lock. The
-     README says so, and a consumer that needs the guarantee uses `mandem launch`.
-   - *Profiles.* The file is read when the service starts, so a bad profile fails the start and the
-     journal says why, not the first launch. A change takes effect at the next restart. `update` validates
-     the file again before it restarts anything and backs the file up with the database.
-   - *Deadlines.* A restart settles `starting` rows to `uncertain` and keeps each row's
-     stored deadline, so a restart never shortens the wait before a release. `update`, `rollback`, `remove`
-     and a plain restart refuse while any launch is `starting`: the caller waiting on it would
-     lose its answer, and the row would turn `uncertain`. They print the rows and deadlines, and `--force`
-     overrides. They also print `uncertain` launches and when each can be released.
-   - *Herdr away.* `recover` and `release` read Herdr. When it is unreachable they fail and say so; an
-     unreachable Herdr is never read as an empty pane. After Herdr itself restarts, the panes of
-     `confirmed` launches are gone. `mandem service status` lists confirmed launches whose pane is empty,
-     so the operator can release them. Nothing releases a launch by itself.
-   - *Backups and launches.* A database restored from a backup does not know the launches made after the
-     backup and the registrations made after it, and the live-agent and registry checks only catch an occupied
-     pane or a registered session on the stream, not a second pane for a stream that the restored database
-     has never heard of. So `rollback` and the restore commands first print the launches in the current database that
-     the backup lacks, and say to check Herdr for those agents before starting the unit.
-   - *Labels and launches.* A launch refuses a pane that carries another session's label and judges names
-     by the same label owner that rule 6 gives the service. With `mandem[NAME]:` labels the launch checks
-     read that scheme, the same parser, and a legacy `mandem:` label is still seen. A test launches into a
-     pane labelled for another session under both schemes.
-   - *Health.* A launching service adds `launches: {starting, uncertain, earliestRelease}` to `/health`.
-     `ok` does not change: an uncertain launch needs a person, but it is not a fault. `mandem service
-     status` prints it.
-9. **Overlap with #63, kept small.** Part 4 builds the generated unit, install from a built folder,
-   update with backup, rollback, remove, and the health states. #63 keeps release binaries and hash
-   verification of downloads, `mandem doctor` beyond the checks above, `hc` and other Herdr command
-   sets, the consumer's version pin, and the clean-machine acceptance test. Part 4 leaves a note on #63
-   with this split before the pull request is opened. Doctor's Herdr and linger checks are written as
-   functions that `mandem service status` calls, so #63 can reuse them.
+     starts agents must have one. `install` takes `--launch-config FILE`, validates it with the service's own
+     loader, copies it to `$XDG_CONFIG_HOME/mandem/consumers/NAME/launch.json`, passes it with
+     `--launch-config`, and prints each profile's name and kind. An unreadable or invalid file stops the
+     install. `--no-launch` installs a service that never starts agents: `POST /launches` answers 503 and it
+     takes no lock. `install` reads the other `mandem-*.service` units and refuses a port or database that
+     one of them already names, comparing real paths. Systemd restarts are safe because the lock dies with the
+     old process. `DATABASE.owner` is never copied by a backup and never deleted by any command here.
+     The older pane launch (`POST /panes/launch`) is not covered by the lock; the README says so.
+   - *Profiles.* The file is read when the service starts, so a bad profile fails the start and the journal
+     says why. A change takes effect at the next restart. `update` validates the file before it restarts
+     anything.
+   - *The restart guard.* `update` and `remove` refuse while any launch is `starting`: the caller waiting on
+     it would lose its answer, and the row would turn `uncertain`. The guard asks the running service
+     (`GET /launches`); when the service does not answer, no start can be running and the guard passes. They
+     print the rows and, with `--force`, go on. They also print `uncertain` launches and when each can be
+     released. A restart never shortens the wait before a release: the stored deadline stays.
+9. **What #63 keeps, and what moved there.** Part 4 builds the generated unit, install from a built folder,
+   update with a backup and an automatic return to the previous version, remove, and status. #63 keeps
+   release binaries and hash verification of downloads, `mandem doctor` beyond the checks above, `hc` and
+   other Herdr command sets, the consumer's version pin, and the clean-machine acceptance test. **Moved to
+   #63 from the first plan for part 4:** a `rollback` command (the previous version is put back
+   automatically when an update fails, and the old version folders stay for a hand rollback);
+   `remove --delete-data`; the comparison of a backup with the launches and registrations made after it
+   (the update's failure message names the backup and says that restoring loses what came after);
+   listing confirmed launches whose pane is empty after a Herdr restart (`mandem launch recover SESSION`
+   already says so for each); copying the launch file into a backup. Doctor's Herdr and linger checks are
+   written as functions that `mandem service status` calls, so #63 can reuse them.
 
 ### macOS stays out of this part
 
@@ -344,17 +357,21 @@ macOS prints that it is not supported, and `mandem serve` still runs by hand the
 - Labels: two services with different names on one fake server launch `engineer` with `fresh: true` and
   neither closes the other's pane; an unnamed service ignores `mandem[x]:` labels and a named one ignores
   `mandem:` labels; the existing label tests pass unchanged for the unnamed service.
-- Launching across a restart, with the real service as a process and the fake `herdr` program from part 3:
-  a restart keeps the stored deadline, so `release` is still refused; `update` refuses while a launch is
-  `starting` and `--force` overrides; the new process gets the lock after the old one is killed, and a
-  second unit on the same database is refused by `install` and, if it is started by hand, by the lock;
-  `recover` and `release` fail while the fake `herdr` is down, and do not treat that as an empty pane;
-  `install` stops on an invalid launch file, prints profile names, and `--no-launch` takes no lock and
-  answers 503 on `POST /launches`; a restore prints the launches the backup lacks.
-- Unit and installer: the unit text has an absolute `ExecStart`, `127.0.0.1` only, the consumer's port and
-  database; a plan run writes nothing; `--apply` writes the files and calls a fake `systemctl` in the
-  right order; a second `install` changes nothing; `update` backs up before it moves `current` and moves
-  it back when health fails; `rollback` and `remove` print what they keep and the commands to go back.
+- Launching and the installer (4b), with the real service as a process and the fake `herdr` program from part 3:
+  `update` refuses while a launch is `starting` and `--force` overrides; when the service does not answer
+  the guard passes; the new process gets the lock after the old one is killed, and `install` refuses a
+  second unit that names the same port or database, comparing real paths; `install` stops on an invalid
+  launch file, prints profile names, and `--no-launch` takes no lock and answers 503 on `POST /launches`.
+- Unit and installer (4b), with a fake service manager and a temporary home: the unit text has an absolute
+  `ExecStart`, the consumer's port and database, the Herdr command as an absolute path, and `RestartSec=5`;
+  a plan run writes nothing; `--apply` writes the files and calls the manager in the right order; a second
+  `install` changes nothing; no Herdr command found stops the install; `update` takes the backup before it
+  moves `current`, the backup holds the data and the `DATABASE.owner` file is not copied, a ready service
+  keeps the new version, and a Herdr that is away still counts as ready; an update whose new version never
+  answers puts `current` back, restarts the old version, exits non-zero, names the backup, prints the
+  restore commands and says whether the schema changed; an update whose old version does not return either
+  says so and leaves the unit stopped; `remove` keeps data, backups, versions and config and prints where;
+  `status` works with the service down and prints the launch counts.
 - Bun tests run the real server on a spare port with a fake `herdr` script on `PATH` whose behavior the
   test flips between down and up.
 
@@ -381,8 +398,10 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
    agent to be prompted and the message to stay until acknowledged.
 10. Have the operator log out and in, or reboot at a convenient time. Expect the unit `active` and health
     `ok: true` without anyone starting anything.
-11. Rehearse an update: build again, run `service update --apply` (step 13 first). Expect a backup file, a new version
-    folder, `current` moved, and `ok: true`. Run `service rollback` once and expect the old version back.
+11. Rehearse an update: build again, run `service update --apply` (step 13 first). Expect a backup file, a new
+    version folder, `current` moved, and the service ready. Then rehearse the failure: update from a `dist`
+    folder whose `mandem-server` exits at once (a scratch copy made for the purpose). Expect the old version
+    back, a non-zero exit, and the message naming the backup and the restore commands.
 12. Rehearse a launch on a pane the coordinating session creates for the purpose, in a scratch worktree,
     never on a pane that holds a working agent: `mandem launch` with a harmless profile. Expect `confirmed`,
     the agent named like the session, and `mandem launches` showing the row. Then close the pane and run
@@ -394,9 +413,12 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
 - [x] 4a: #77, then the fake Herdr down and up, then the failing tests for rules 1 to 4.
 - [x] 4a: rules 1 to 4: no environment, connection state and probe, pending wakes, honest health.
 - [x] 4a: failing tests for rules 5 and 6, then the consumer name, port, database and label owner.
-- [ ] 4b: failing tests for rule 7, then the unit generator, installer, update, rollback and remove.
-- [ ] 4b: failing tests for rule 8, then the launch-file install, the restart guards and the health fields.
-- [x] 4a: README and plan update for the service. [ ] 4b: the note on #63 with the split.
+- [ ] 4b: failing tests for rule 7 (the unit generator, the version layout, the service manager fake), then
+  `install`, `update` with the backup and the automatic return, `remove` and `status`.
+- [ ] 4b: failing tests for rule 8 (the launch file at install, the other-unit check, the restart guard),
+  then the code, the README, and the live steps.
+- [x] 4a: README and plan update for the service.
+- [x] 4b plan: the smaller version written, and the note on #63 with what moved there.
 
 ## Surprises and decisions log
 
@@ -405,12 +427,10 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
 
 ## Current result
 
-Parts 1 and 2 are merged (#65, #73). Part 3 is merged as #76 (60ae2c1). Part 4 has its rules written above,
-including how it keeps the part 3 lock, profiles, stream rule and start deadlines true across a restart. It is
-on branch `feat/background-service-64`, built in two pull requests: 4a, the service without a pane (rules 1
-to 6 and the parts of rule 8 that live in the service), then 4b, install, update, rollback and remove.
-The last launch edges of #77 are fixed first, in 4a. Pull request 4a is built and in review; 4b waits for it.
+Parts 1 and 2 are merged (#65, #73). Part 3 is merged as #76 (60ae2c1). Pull request 4a (#78) is the service
+without a pane, and is in review. Pull request 4b is the smaller installer in rules 7 to 9 above: install,
+update with a backup and an automatic return to the previous version, remove, status, and the restart guard.
+It is planned on branch `feat/service-install-64`, built on 4a, and its code waits for 4a to merge.
 
-Next step: when 4a is merged, look for a smaller 4b before building it, and propose leaving to #63 any piece
-that the first installation on one machine does not need (rollback, remove with `--delete-data`, the backup
-comparison). Change this plan first if the design changes.
+Next step: when 4a has merged, merge `main` into `feat/service-install-64` and write the failing tests for
+rule 7, starting with the service manager fake and the unit text. Change this plan first if the design changes.
