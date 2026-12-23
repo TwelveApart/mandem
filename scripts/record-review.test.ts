@@ -88,11 +88,19 @@ describe("record review", () => {
     expect(posted(github, "statuses")).toEqual([]);
   });
 
-  it("refuses a closed or merged pull request and a base other than main, and posts nothing", async () => {
-    for (const change of [{ state: "CLOSED" }, { state: "MERGED" }, { baseRefName: "staging" }]) {
+  it("refuses a closed or merged pull request and a base other than main, says what to do, and posts nothing", async () => {
+    const cases: readonly { readonly change: Record<string, string>; readonly message: RegExp; readonly notMessage?: RegExp }[] = [
+      { change: { state: "CLOSED" }, message: /is CLOSED.*Reopen it/u },
+      { change: { state: "MERGED" }, message: /has been merged.*No review can be recorded/u, notMessage: /Reopen|Retarget/u },
+      { change: { baseRefName: "staging" }, message: /targets staging.*Retarget it to main/u },
+    ];
+    for (const { change, message, notMessage } of cases) {
       const github = fakeGithub(head);
       Object.assign(github.pullRequest, change);
-      await expect(recordReview(await reviewFromArguments(flags()), github.client)).rejects.toThrow(/not OPEN|not main/u);
+      const failure: unknown = await recordReview(await reviewFromArguments(flags()), github.client).then(() => undefined, (error: unknown) => error);
+      expect(String(failure)).toMatch(message);
+      if (notMessage) expect(String(failure)).not.toMatch(notMessage);
+      expect(String(failure)).toContain("Nothing was posted");
       expect(posted(github, "comments")).toEqual([]);
       expect(posted(github, "statuses")).toEqual([]);
     }

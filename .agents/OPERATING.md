@@ -146,8 +146,11 @@ them. `decision` records what the words mean. A changed plan needs a new approva
 `apply-ruleset`, `set-issue-graph`, and `sync-issue-projection` still need the operator's own
 standalone `APPROVED` or `DENIED` response in the active Mandem conversation. Before requesting it,
 state the action and its immutable target. For `apply-ruleset` that is the plan digest, ruleset
-digest, and implementation commit. For the two issue-graph actions it is the exact approval target
-that `bun run issue-graph:remote:sync` prints. Record the exact response in the native
+digest, and implementation commit. For `set-issue-graph` the target is what `bun run
+issue-graph:native:apply -- --file <manifest>` prints without `--apply`; that preview writes nothing.
+For `sync-issue-projection` it is what `bun run issue-graph:remote:sync -- --approval-issue <uuid>`
+prints. Without `--apply`, that sync command can still commit and push a transaction record to the
+native issue before it prints the target. Record the exact response in the native
 issue using `Mandem-Approval: v1`, push that issue ref, and verify the remote ref before acting. A
 changed target needs a new response. Do not substitute a GitHub approval, infer approval from
 broader wording, or require another account.
@@ -175,11 +178,11 @@ Repeat `--author-session` for every session that wrote or revised the change. Us
 changes-required` for a review that found something that must be fixed. The command refuses a
 reviewer who is also an author (ignoring case), an empty author list, a missing or empty review file,
 a pull request that is not open or does not target `main`, and a head that is not the pull request's
-current head. Name the repository as `TwelveApart/mandem`; the old name `BrandonJF/mandem` may fail. It first posts the review text as a pull
-request comment that names the head, the reviewer, the authors and the SHA-256 of the text. Then it
-posts the status, which links to that comment. A status is `success` for a clean review and `failure`
-for changes-required. If the comment fails, no status is posted. If the status fails, the comment
-stays and the command says so; run it again.
+current head. Name the repository as `TwelveApart/mandem`; the old name `BrandonJF/mandem` may fail.
+It first posts the review text as a pull request comment that names the head, the reviewer, the
+authors and the SHA-256 of the text. Then it posts the status, which links to that comment. A status
+is `success` for a clean review and `failure` for changes-required. If the comment fails, no status
+is posted. If the status fails, the comment stays and the command says so; run it again.
 
 A later verdict on the same head replaces the earlier one, because the newest status decides. A new
 commit makes a new head with no status, so it needs a new review. GitHub requires the branch to be up
