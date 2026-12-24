@@ -428,7 +428,7 @@ test("release refuses when an agent that has the session's name runs in another 
   await f.launcher.launch(request()).catch(() => undefined);
   f.advance(afterDeadline);
   f.herdr.addAgent({ paneId: "w9:p1", kind: "codex", status: "idle", name: "builder-a", label: "mandem:eng-a", cwd: "/elsewhere" });
-  await expect(f.launcher.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(/named builder-a.*pane w9:p1.*labelled mandem:eng-a.*relabel the pane.*or end the agent/su);
+  await expect(f.launcher.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(/named builder-a.*pane w9:p1.*labelled mandem:eng-a.*rename or end the agent/su);
 });
 
 test("a registered session whose live agent sits in a foreign-labelled pane still holds its stream, and so does a live agent that has its name there", async () => {
@@ -436,11 +436,18 @@ test("a registered session whose live agent sits in a foreign-labelled pane stil
   f.registry.set("old", { session: "old", stream: "issue:1", paneId: "w9:p2" });
   await expect(f.launcher.launch(request({ session: "new" }))).rejects.toThrow(/session old is registered on stream issue:1 to pane w9:p2.*labelled mandem:old.*relabel the pane.*or end the agent/su);
   f.registry.set("old", { session: "old", stream: "issue:1", paneId: "w9:p7" }); // a stale pane ID, the agent has the name
-  await expect(f.launcher.launch(request({ session: "new" }))).rejects.toThrow(/live agent named old in pane w9:p2.*labelled mandem:old.*relabel the pane/su);
+  await expect(f.launcher.launch(request({ session: "new" }))).rejects.toThrow(/live agent named old in pane w9:p2.*labelled mandem:old.*rename or end the agent/su);
   expect(f.herdr.starts).toHaveLength(0);
 });
 
 test("the refusal for a foreign pane says how a person gets out, when the consumer that owns the label no longer runs", async () => {
   const f = setup([], [{ paneId: "w4:p1", cwd: "/work/a", label: "mandem:other" }], {}, "alpha");
   await expect(f.launcher.launch(request())).rejects.toThrow(/mandem:other.*owns.*relabel or close the pane in Herdr/su);
+});
+
+test("when the agent's name is what blocks a launch, the message says rename or end the agent, and not relabel the pane", async () => {
+  const f = setup([{ paneId: "w9:p2", kind: "codex", status: "working", name: "builder-a", label: "mandem:other" }], defaultPanes, {}, "alpha");
+  const refusal = await f.launcher.launch(request()).then(() => "", (error: Error) => error.message);
+  expect(refusal).toMatch(/named builder-a already exists.*labelled mandem:other.*rename or end the agent/su);
+  expect(refusal).not.toMatch(/relabel/u);
 });

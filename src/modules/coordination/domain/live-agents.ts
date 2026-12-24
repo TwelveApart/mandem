@@ -68,9 +68,13 @@ export function agentNamed(server: LiveServer, name: string): PresentAgent | und
   return other ? { paneId: other.paneId, name, label: other.label } : undefined;
 }
 
-/** The way out for an agent in another consumer's pane: it is not ours to end by label, so a person relabels the pane or ends it. */
-export function foreignNote(agent: PresentAgent): string {
-  return agent.label === undefined ? "" : ` The pane is labelled ${agent.label}, which this service does not own: relabel the pane in Herdr, or end the agent`;
+/**
+ * The way out for an agent in another consumer's pane. When the pane blocks, a person relabels the pane or ends the
+ * agent. When the agent's name blocks, relabelling does nothing: the agent is renamed or ended.
+ */
+export function foreignNote(agent: PresentAgent, blocker: "pane" | "name" = "pane"): string {
+  if (agent.label === undefined) return "";
+  return ` The pane is labelled ${agent.label}, which this service does not own: ${blocker === "pane" ? "relabel the pane in Herdr, or end the agent" : "rename or end the agent"}`;
 }
 
 export type AgentMatch =

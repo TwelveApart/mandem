@@ -75,6 +75,11 @@ function isDirectory(path: string): boolean {
   try { return statSync(path).isDirectory(); } catch { return false; }
 }
 
+/** The profiles of a launch configuration, read with the service's own parser. Throws when the file is not valid. */
+export function describeLaunchConfig(path: string): { name: string; kind: string }[] {
+  return [...parse(readFileSync(path, "utf8")).entries()].map(([name, profile]) => ({ name, kind: profile.kind }));
+}
+
 export function loadLaunchPolicy(path: string): LaunchPolicy {
   const profiles = parse(readFileSync(path, "utf8"));
   return {

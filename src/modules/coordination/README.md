@@ -48,6 +48,77 @@ strictly after that ID. Acknowledgements are per logical session; reading a topi
 returns acknowledged messages too. Messages and receipts survive service restart.
 The initial slice retains messages indefinitely; the owner must monitor disk space.
 
+## Installing the service
+
+`mandem service install|update|remove|status --consumer NAME` installs one consumer's service as a systemd
+user unit, from a build you made with `bun run build`. It runs only on Linux. Every command except `status`
+first prints a plan and changes nothing until you run it again with `--apply`. The plan lists the checks, every
+folder, copy (with its SHA-256), file written (the whole unit text), link that moves, and `systemctl --user`
+command; the same code prints a step and runs it. A step already in place is marked so, and a second `install`
+says "Nothing to change". The only thing run before `--apply` is `DIST/mandem-server --version`.
+
+```sh
+mandem service install --consumer alpha --from dist --port 8201 --launch-config launch.json   # plan
+mandem service install --consumer alpha --from dist --port 8201 --launch-config launch.json --apply
+mandem service status --consumer alpha
+mandem service update --consumer alpha --from dist --apply
+mandem service remove --consumer alpha --apply
+```
+
+- **Layout.** Versions are shared: `$XDG_DATA_HOME/mandem/versions/<version>-<hash>/` holds `mandem`,
+  `mandem-server` and `SHA256SUMS`, where `<hash>` starts the SHA-256 of the `SHA256SUMS` text, which names both
+  binaries (a build where only `mandem` changed gets its own folder). Each consumer has its
+  own link `$XDG_DATA_HOME/mandem/consumers/NAME/current`, and the unit runs through it. The unit is
+  `$XDG_CONFIG_HOME/systemd/user/mandem-NAME.service`, with `Restart=on-failure`, `RestartSec=5` (longer than the
+  one-second retry for the database lock), `UMask=0077`, and logs in the journal: `journalctl --user -u
+  mandem-NAME.service`. The database is `$XDG_STATE_HOME/mandem/consumers/NAME/coordination.sqlite`, and the unit names it with
+  `--db` and an absolute path, so the installer and the service cannot work it out differently. An empty `XDG_*`
+  value counts as unset.
+- **Launching or not.** `install` needs `--launch-config FILE` (validated with the service's own loader, copied to
+  `$XDG_CONFIG_HOME/mandem/consumers/NAME/launch.json`, its profiles printed; the service then takes the database
+  lock) or `--no-launch` (the service never starts agents and takes no lock). The older pane launch
+  (`POST /panes/launch`) is not covered by the lock. The Herdr command is `--herdr-command`, then
+  `HERDR_BIN_PATH`, then `PATH`, written as an absolute path; `--no-herdr` writes `--no-herdr`.
+- **What runs is what the service says runs.** `/health` reports `build`: the `version` and the `sha256` of the
+  executable the process runs, the same value as `sha256sum` of the installed `mandem-server`. `install`,
+  `update` and `status` compare that with the build they expect and never trust the `current` link alone:
+  "already runs" and "Nothing to change" need a match and good health. `status` prints the linked and the running
+  build side by side, and says NOT the linked version when they differ.
+- **Refusals before anything is written.** A port or database that another `mandem-*.service` unit names
+  (real paths compared), port 8991, a port in use now, a different input from what is installed (use `update` or
+  `remove`), and a `dist` folder whose version folder holds other content.
+- **Linger and the journal.** Without `loginctl enable-linger` the service stops at logout and does not start at
+  boot. `install` and `status` print the command; they never change it. `install` also warns when the journal is
+  not persistent.
+- **Update.** In order: refuse while a launch is `starting` (the caller waiting on it would lose its answer; the
+  guard passes only when nothing listens, or the launch list is readable and nothing is starting; a timeout or an
+  error refuses; `--force` goes on); write `update.json` in the consumer's state folder (the previous and the new
+  link target and build, the old launch file text, the backup path, the database schema digest); install the new
+  version beside the old; take a backup with `VACUUM INTO` (safe while the service runs; `DATABASE.owner` is never
+  copied) to `backups/coordination-<UTC time>-<old version>.sqlite`; ask the guard again; with `--launch-config FILE`,
+  replace the installed launch file; move `current` in one rename; restart; wait up to 30 seconds (`--wait-seconds N`,
+  by the clock) for `/health` to answer with its database working **as the new build**. HTTP 200, or 503 because Herdr
+  is away, counts as ready, and the update says Herdr is away. When it is ready the record is deleted. If it is not,
+  the previous version is put back by itself (link, launch file, restart, wait for the previous build), the record
+  is deleted, the command exits non-zero, and the message names the backup, says whether the database schema changed
+  while the new version ran (then the previous version may not read it), and prints the commands to restore the
+  backup by hand: stop the unit, copy the backup over the database, delete the `-wal` and `-shm` files, start the
+  unit. Restoring loses what was written after the backup. If the previous version does not come back either, the
+  unit is left stopped and the record stays.
+- **An update that was interrupted** (a closed terminal, a power cut, Ctrl-C) leaves `update.json`. `status` says
+  UPDATE NOT FINISHED. Running `mandem service update --consumer NAME` again (no `--from` needed) settles it first,
+  printing a plan like any other: when the new build runs and answers it deletes the record and says the update
+  finished; otherwise it puts the previous version back, as above, exits non-zero, and says to run the update again to
+  retry. `install` refuses while a record exists, and `remove` refuses unless `--force`, which also deletes it.
+- **Folders.** The plan lists every folder it creates, parents included. A folder that exists is never changed (a
+  link to a folder counts as a folder); a private folder that exists with a looser mode is reported in the plan and
+  left as it is, and the plan says which `chmod` to run.
+- **Remove** stops and disables the unit and deletes the unit file and the `current` link. It keeps the database,
+  `DATABASE.owner`, backups, installed versions and configuration, and says where they are; deleting them is your
+  own `rm`. Rolling back by command, deleting data by command, and comparing a backup with what was written after it
+  are left to #63. A restart of a launching service never shortens the wait before a release: each launch keeps its
+  stored deadline.
+
 ## Herdr
 
 The service needs no pane and no `HERDR_*` variable. Herdr is on unless `--no-herdr` says otherwise. The

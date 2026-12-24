@@ -21,14 +21,14 @@ function setup(options: { registered?: Record<string, { paneId?: string }>; agen
   const failures: string[] = [];
   const problems: string[] = [];
   const possibly: string[] = [];
-  const state = { stopped: false, dbFails: false, afterWake: undefined as undefined | (() => Promise<void>) };
+  const state = { probes: 0, stopped: false, dbFails: false, removeFails: false, afterWake: undefined as undefined | (() => Promise<void>) };
   const store = createSqliteWakeStore(db);
   const make = () => createWakeDispatcher({
-    store: { ...store, async keep(...args) { if (state.dbFails) throw new Error("database is locked"); return store.keep(...args); } },
+    store: { ...store, async keep(...args) { if (state.dbFails) throw new Error("database is locked"); return store.keep(...args); }, async remove(...args) { if (state.removeFails) throw new Error("database is locked"); return store.remove(...args); } },
     herdr: { readServer: () => io.readServer(), wake: async (...args) => { await io.wake(...args); await state.afterWake?.(); } }, now: () => new Date(time),
     sessions: { async get(session) { return registered[session] ? { paneId: registered[session]?.paneId } : undefined; } },
     messages: { async unacknowledgedSince(topic, id) { return sent.filter((candidate) => candidate.startsWith(`${topic}#`) && Number(candidate.split("#")[1]) >= Number(id) && !acked.has(candidate)).length; } },
-    onFailure: (text) => failures.push(text), onProblem: (text) => problems.push(text), onPossiblyDelivered: (text) => possibly.push(text), stopped: () => state.stopped,
+    onFailure: (text) => failures.push(text), onProblem: (text) => problems.push(text), onPossiblyDelivered: (text) => possibly.push(text), stopped: () => state.stopped, askForProbe: () => { state.probes++; },
   });
   /** A message exists in the inbox, then its wake is tried. */
   const post = async (dispatcher: ReturnType<typeof make>, m: PlaneMessage) => { sent.push(`${m.topic}#${m.id}`); await dispatcher.attempt(m); };
@@ -211,6 +211,7 @@ test("a wake that failed as unavailable asks for one more try at the next good p
   f.herdr.setDown(true);
   await f.post(f.dispatcher, message("1"));
   expect(f.dispatcher.needsRetry()).toBe(true);
+  expect(f.state.probes).toBe(1); // the service is asked to probe now, after the flag is set
   await f.dispatcher.retryPending(); // still away: this retry fails as unavailable too
   expect(f.dispatcher.needsRetry()).toBe(false);
   // A stale pane is not "unavailable": it asks for nothing.
@@ -222,4 +223,69 @@ test("a wake that failed as unavailable asks for one more try at the next good p
   h.herdr.setFault({ promptTimesOut: true });
   await h.post(h.dispatcher, message("1"));
   expect(h.dispatcher.needsRetry()).toBe(false);
+});
+
+test("once a prompt has gone out, a failed database write is logged and is not kept as a failed wake, so it is never prompted twice", async () => {
+  const f = setup();
+  f.herdr.setDown(true);
+  await f.post(f.dispatcher, message("1"));
+  f.herdr.setDown(false);
+  f.state.removeFails = true; // clearing the row fails after the prompt went out
+  await f.dispatcher.retryPending();
+  expect(f.herdr.prompts).toHaveLength(1);
+  expect(f.problems.join(" ")).toContain("database is locked");
+  expect(f.failures).toHaveLength(1); // only the first, real failure while Herdr was away
+  // The same for a live wake that clears an older kept row.
+  const g = setup();
+  g.herdr.setDown(true);
+  await g.post(g.dispatcher, message("1"));
+  g.herdr.setDown(false);
+  g.state.removeFails = true;
+  await g.post(g.dispatcher, message("2"));
+  expect(g.herdr.prompts).toHaveLength(1);
+  expect(g.problems.join(" ")).toContain("database is locked");
+  expect(g.failures).toHaveLength(1);
+  expect(g.db.query<{ messages: number }, []>("SELECT messages FROM session_wakes").all()).toEqual([{ messages: 1 }]); // no kept wake for message 2
+});
+
+test("a kept wake that cannot be cleared after its prompt is cleared later without a second prompt", async () => {
+  const f = setup();
+  f.herdr.setDown(true);
+  await f.post(f.dispatcher, message("1"));
+  f.herdr.setDown(false);
+  f.state.removeFails = true;
+  f.state.afterWake = async () => { f.state.afterWake = undefined; void f.dispatcher.retryPending(); }; // a second pass is asked for during the first
+  await f.dispatcher.retryPending();
+  await f.dispatcher.retryPending(); // and a later reconnect
+  expect(f.herdr.prompts).toHaveLength(1); // prompted once, though the row could not be cleared
+  f.state.removeFails = false;
+  await f.dispatcher.retryPending(); // the database works again: the row is cleared, still without a prompt
+  expect(f.herdr.prompts).toHaveLength(1);
+  expect(f.db.query<{ messages: number }, []>("SELECT messages FROM session_wakes").all()).toEqual([]);
+  // A message that arrives after that prompt is a new wake and is prompted for.
+  f.herdr.setDown(true);
+  await f.post(f.dispatcher, message("2"));
+  f.herdr.setDown(false);
+  await f.dispatcher.retryPending();
+  expect(f.herdr.prompts).toHaveLength(2);
+});
+
+test("a wake kept while a retry pass is running is retried by one more pass, not left for the next reconnect", async () => {
+  const f = setup({ registered: { eng: { paneId: "w1:p1" }, qa: { paneId: "w2:p1" } }, agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }, { paneId: "w2:p1", kind: "codex", status: "idle", name: "qa" }] });
+  f.herdr.setDown(true);
+  await f.post(f.dispatcher, message("1"));
+  await f.post(f.dispatcher, message("2", "qa"));
+  f.herdr.setDown(false);
+  f.state.afterWake = async () => { // while the pass is between its first and second prompt, a live wake for eng fails as unavailable
+    f.state.afterWake = undefined;
+    f.herdr.setDown(true);
+    await f.post(f.dispatcher, message("3"));
+    f.herdr.setDown(false);
+    f.dispatcher.retryPending(); // the probe that sees Herdr usable again asks for a pass while one runs
+  };
+  await f.dispatcher.retryPending();
+  while (f.dispatcher.needsRetry()) await Bun.sleep(5);
+  await f.dispatcher.retryPending();
+  expect(f.herdr.prompts.map((prompt) => prompt.target)).toEqual(["w1:p1", "w2:p1", "w1:p1"]);
+  expect(await f.dispatcher.pending()).toMatchObject({ count: 0 });
 });

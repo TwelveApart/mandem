@@ -37,6 +37,11 @@ export interface WakeDispatcherOptions {
   onProblem?(text: string): void;
   /** Called with a sentence for a prompt that timed out, which may have arrived and is not sent again. */
   onPossiblyDelivered?(text: string): void;
+  /**
+   * Called after a live wake failed as unavailable and `needsRetry` is set, so the service probes Herdr now: the probe
+   * that the failed call asked for may already have finished before the dispatcher knew the wake failed.
+   */
+  askForProbe?(): void;
   /** True once the service is stopping, so a retry ends between sessions. */
   stopped?(): boolean;
 }
@@ -51,6 +56,13 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
   let retrying: Promise<void> | undefined;
   let possiblyDelivered = 0;
   let retryNext = false;
+  let rerun = false;
+  /** The newest message of a session that needs no prompt (it was prompted, or read) whose row the database could not clear. */
+  const settled = new Map<string, string>();
+  async function clear(topic: string, id: string): Promise<void> {
+    try { await store.remove(topic, id); settled.delete(topic); }
+    catch (error) { settled.set(topic, id); problem(`Could not clear the wake for ${topic}`, error); }
+  }
   const problem = (text: string, error: unknown) => options.onProblem?.(`${text}: ${error instanceof Error ? error.message : String(error)}`);
   /** Wakes whoever `wakeRoute` says, or nobody. Throws a reason when the wake failed, PossiblyDelivered when the prompt timed out. */
   async function deliver(topic: string, id: string, urgent: boolean, waiting: number): Promise<boolean> {
@@ -76,40 +88,55 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
       if (options.stopped?.()) return;
       const session = wake.topic.slice(prefix.length);
       try {
-        if (await messages.unacknowledgedSince(wake.topic, wake.firstId, session) === 0) { await store.remove(wake.topic, wake.lastId); continue; }
+        // A prompt already went out for this very message and only the clearing failed: clear again, never prompt again.
+        if (settled.get(wake.topic) === wake.lastId || await messages.unacknowledgedSince(wake.topic, wake.firstId, session) === 0) { await clear(wake.topic, wake.lastId); continue; }
         await deliver(wake.topic, wake.lastId, wake.urgent, wake.messages);
-        await store.remove(wake.topic, wake.lastId);
       } catch (error) {
         if (error instanceof PossiblyDelivered) {
           noteDelivered(wake.topic, wake.lastId, error);
-          try { await store.remove(wake.topic, wake.lastId); } catch (storeError) { problem(`Could not clear the wake for ${wake.topic}`, storeError); }
+          await clear(wake.topic, wake.lastId);
           continue;
         }
         const text = error instanceof Error ? error.message : String(error);
         options.onFailure?.(`Message ${wake.lastId} for ${session}: ${text}`);
         try { await store.failedAgain(wake.topic, text); } catch (storeError) { problem(`Could not record the failed wake for ${wake.topic}`, storeError); }
+        continue;
       }
+      // The prompt went out. A database that cannot clear the row now is a problem to log, never a failed wake, and the row
+      // is remembered as settled so the next pass clears it without prompting again.
+      await clear(wake.topic, wake.lastId);
     }
+  }
+  /** One pass, then another while a live wake failed as unavailable after the pass read its list, or a pass was asked for meanwhile. */
+  async function passes(): Promise<void> {
+    do {
+      rerun = false;
+      retryNext = false;
+      await retryAll();
+    } while (!options.stopped?.() && (rerun || retryNext));
   }
   return {
     async attempt(message) {
       if (!message.topic.startsWith(prefix)) return;
+      let sent = false;
       try {
         // A prompt that went out says to read the inbox, so it covers the session's kept row up to this message.
-        if (await deliver(message.topic, message.id, message.type === "stream.need", 1)) await store.remove(message.topic, message.id);
+        sent = await deliver(message.topic, message.id, message.type === "stream.need", 1);
       } catch (error) {
         if (error instanceof PossiblyDelivered) { noteDelivered(message.topic, message.id, error); return; }
-        if (error instanceof HerdrUnavailable) retryNext = true;
+        if (error instanceof HerdrUnavailable) { retryNext = true; options.askForProbe?.(); }
         const text = error instanceof Error ? error.message : String(error);
         options.onFailure?.(`Message ${message.id} for ${message.topic.slice(prefix.length)}: ${text}`);
         try { await store.keep({ id: message.id, topic: message.topic, type: message.type }, options.now().toISOString(), text); }
         catch (storeError) { problem(`Could not keep the wake for message ${message.id}`, storeError); }
+        return;
       }
+      if (sent) await clear(message.topic, message.id);
     },
     needsRetry: () => retryNext,
     retryPending() {
-      retryNext = false;
-      retrying ??= retryAll().catch((error) => problem("A retry of the kept wakes failed", error)).finally(() => { retrying = undefined; });
+      if (retrying) { rerun = true; return retrying; }
+      retrying = passes().catch((error) => problem("A retry of the kept wakes failed", error)).finally(() => { retrying = undefined; });
       return retrying;
     },
     async pending() {
