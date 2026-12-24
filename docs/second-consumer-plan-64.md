@@ -318,18 +318,30 @@ Nothing was started, stopped or changed. The one real server was untouched.
      change" need a match **and** good health; a link that names the new version while the old process still
      runs, or while nothing answers, is an unfinished update, not a finished one. `status` prints the linked and
      the running version side by side.
-   - **An update leaves a record while it is in progress.** `$XDG_STATE_HOME/mandem/consumers/NAME/update.json`
-     is written (one rename) before the update changes anything and removed when the update succeeds or the
-     return to the previous version has completed. It holds: the previous and the new link target, the SHA-256 of
-     each `mandem-server`, the text of the launch file that was installed before (or none), the backup path and
-     the start time. A rerun of `update` (no `--from` needed) finds it, says so, and settles it first: when the
-     new version is the one that runs, with good health, it removes the record and says the update finished;
-     otherwise it puts the previous version back (link, launch file, restart, wait for the previous version's
-     build) and removes the record, exits non-zero, and says to run `update` again to retry. `status` prints an
-     unfinished update. `install` refuses while one exists, and `remove` refuses unless `--force`, which also
-     deletes the record (a record left behind would block the next `install`). `--wait-seconds N` (1 to 600)
-     sets the health wait of `install` and `update`. The launch file named by
-     `--launch-config` is replaced next to the link move, after the backup, and goes back with the version.
+   - **An update leaves a record while it is in progress.** `update.json` sits beside the database that the
+     unit names (so does `backups/`; every command finds them from the unit's `--db`, never from its own
+     environment) and is written (one rename) before the update changes anything. It is removed when the update
+     succeeds or the return to the previous version has completed. It holds: the previous and the new link target and
+     the SHA-256 of each `mandem-server`; the launch file's path, its text before and the SHA-256 of the new one
+     (when `--launch-config` replaces it); the backup path and the schema digest; the `phase` (`started`, then
+     `restarted` once the restart command has returned); and the `owner`, the process id and start time of the
+     process that runs the update. One function reads it for `install`, `update`, `remove` and `status`.
+     - A record whose owner process still lives is an update that is going on, not one that did not finish:
+       `update`, `install` and `remove` refuse ("still running (process N)") and `status` says UPDATE RUNNING. The
+       same process id with another start time is another process.
+     - A rerun of `update` (no `--from` needed) settles an unfinished record first. It is finished only when the new
+       version is linked and runs (the build `/health` reports), the new launch file is in place, and, for an update
+       that keeps the same build (only the launch file changed), the phase is `restarted`. Then the record is
+       deleted. Otherwise the previous version is put back (link, launch file, restart, wait for the previous
+       build), the record is deleted, the command exits non-zero, and it says to run `update` again to retry.
+       A build given with `--from` that is not the build of the unfinished update is never installed by settling:
+       the command says "was NOT installed" and exits non-zero. When the previous folder is gone and the new version
+       does not run, it says so before changing anything and names the way out that keeps the database:
+       `remove --force`, then `install` with a build that works.
+     - `status` prints an unfinished update. A record with no unit and no link is left over: `install` and `update`
+       say to run `remove`, which deletes it without `--force`. With a unit or a link, `install` refuses and
+       `remove` refuses unless `--force`, which also deletes the record. The launch file named by `--launch-config`
+       is replaced next to the link move, after the backup, and goes back with the version.
    - **Paths.** All from `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME` (defaults under `$HOME`). Versions
      are shared: `$XDG_DATA_HOME/mandem/versions/<version>-<hash>/`. `current` is per consumer, so one consumer
      updates without the other: `$XDG_DATA_HOME/mandem/consumers/NAME/current`, and the unit's `ExecStart` goes
@@ -351,6 +363,9 @@ Nothing was started, stopped or changed. The one real server was untouched.
      written as an absolute path, because a unit's `PATH` does not hold it. When none is found, `install`
      stops and says to pass `--herdr-command` or `--no-herdr` (which writes `--no-herdr` in the unit, and is
      refused together with a launch file, because a launching service needs Herdr).
+   - `install` on a consumer that is already installed with the same input changes nothing, unless the service does
+     not run as installed. `enable --now` starts a unit that is not running and leaves one that runs alone, so an
+     active unit that runs another build is restarted (`systemctl --user restart`).
    - `install` on a consumer that is already installed with the same input changes nothing. With different input
      (another port, Herdr command, launch file or dist) it refuses and points to `update` or `remove`. Before it
      writes anything it refuses a port or database that another `mandem-*.service` unit names, and a port that
@@ -562,12 +577,11 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
 
 ## Current result
 
-Parts 1 and 2 are merged (#65, #73). Part 3 is merged as #76 (60ae2c1). Pull request 4a (#78) is the service
-without a pane, and is in review. Pull request 4b is the smaller installer in rules 7 to 9 above: install,
-update with a backup and an automatic return to the previous version, remove, status, and the restart guard.
-It is planned on branch `feat/service-install-64`, built on 4a, and its code waits for 4a to merge.
+All four parts of #64 are merged: part 1 (#65, #72), part 2 (#73), part 3 (#76), part 4a (#78) and part 4b (#82,
+at 1258bb0). The live installation (the steps above) is with the coordinating session and the operator. The
+remaining edges of the installer's update, found by the review of #82, are fixed in the pull request for #83
+(rule 7: the record's phase, owner and launch file hash, one reader, the record beside the database, a restart of an
+active unit on install, and numeric message ids in the wake dispatcher).
 
-Next step: when 4a has merged, merge `main` into `feat/service-install-64` and write the failing tests for
-rule 7, starting with the service manager fake and the unit text. Change this plan first if the design changes.
-After the review of #78 this branch holds 4a's reviewed plan rules 2 to 6 (merged from `feat/background-service-64`
-at 3841cfb); the 4b rules 7 to 9 are unchanged in design, apart from what "ready" and `status` mean above.
+Next step: none for #64's builder part. Follow-ups are their own issues: #70 (the `independent-review` required
+check) and #81 (typed review findings).

@@ -651,7 +651,8 @@ test("the unit names the database with --db, and update backs up the database th
   writeFileSync(p.unit, readFileSync(p.unit, "utf8").replace(`--db ${db}`, `--db ${moved}`));
   const { code, text } = await run(m, updateArgs(m));
   expect(code, text).toBe(0);
-  expect(readdirSync(join(p.state, "backups"))).toHaveLength(1);
+  expect(readdirSync(join(m.root, "moved", "backups"))).toHaveLength(1); // beside the database the unit names
+  expect(existsSync(join(p.state, "backups")) ? readdirSync(join(p.state, "backups")) : []).toHaveLength(0);
   expect(text).toContain(`${moved} -> `);
 });
 
@@ -785,6 +786,187 @@ test("remove runs daemon-reload again when it failed the first time, after the u
   const second = await run(m, { action: "remove", apply: true });
   expect(second.code, second.text).toBe(0);
   expect(m.systemctlCalls().filter((call) => call.includes("daemon-reload"))).toHaveLength(3); // install, the failed one, the repeat
+});
+
+// ---- #83: the remaining update edges --------------------------------------------------------------------------------
+
+/** Installs build A, then starts `update --from A --launch-config NEW` and kills it at `where`. */
+async function launchOnlyUpdate(m: Machine, where: "backup" | "restart" | "record-removal"): Promise<{ from: string; before: string; next: string }> {
+  const first = installArgs(m, { apply: true });
+  await run(m, first);
+  const p = paths(m);
+  const database = new Database(join(p.state, "coordination.sqlite"));
+  database.exec("PRAGMA journal_mode = WAL; CREATE TABLE notes (id INTEGER PRIMARY KEY); INSERT INTO notes DEFAULT VALUES;");
+  database.close();
+  const before = readFileSync(p.launch, "utf8");
+  const next = m.launchFile("reviewer");
+  const base = m.host();
+  const args = { action: "update" as const, from: first.from!, launchConfig: next, apply: true };
+  let reached = false;
+  const die = <T>(): Promise<T> => { reached = true; return never<T>(); };
+  const overrides: Record<string, unknown> = {};
+  if (where === "backup") overrides.backupDatabase = () => die<void>();
+  if (where === "restart") overrides.runSystemd = (intent: Parameters<typeof base.runSystemd>[0]) => (intent.kind === "restart" ? die<void>() : base.runSystemd(intent));
+  if (where === "record-removal") overrides.removeFile = (path: string) => { if (path === record(m)) throw new Error("killed"); base.removeFile(path); };
+  const done = run(m, args, overrides);
+  if (where === "record-removal") await done;
+  else for (let waited = 0; waited < 400 && !reached; waited++) await Bun.sleep(5);
+  return { from: first.from!, before, next };
+}
+
+test("#83.1 an interrupted update that only changes the launch file is not reported as finished", async () => {
+  for (const where of ["backup", "restart"] as const) {
+    const m = setup();
+    const { from, before } = await launchOnlyUpdate(m, where);
+    expect(existsSync(record(m)), where).toBe(true);
+    const restartsBefore = m.systemctlCalls().filter((call) => call.includes("restart")).length;
+    const rerun = await run(m, { action: "update", from, launchConfig: m.launchFile("reviewer"), apply: true });
+    expect(rerun.text, where).not.toContain("The update has finished");
+    expect(rerun.code, where).toBe(1);
+    expect(readFileSync(paths(m).launch, "utf8"), where).toBe(before); // the old launch file, and the service restarted with it
+    expect(m.systemctlCalls().filter((call) => call.includes("restart")).length, where).toBe(restartsBefore + 1);
+    expect(existsSync(record(m)), where).toBe(false);
+  }
+});
+
+test("#83.1 a launch-file-only update killed after the restart is finished by the rerun", async () => {
+  const m = setup();
+  const { from } = await launchOnlyUpdate(m, "record-removal");
+  const rerun = await run(m, { action: "update", from, apply: true });
+  expect(rerun.code, rerun.text).toBe(0);
+  expect(rerun.text).toContain("The update has finished");
+  expect(readFileSync(paths(m).launch, "utf8")).toContain("reviewer");
+  expect(existsSync(record(m))).toBe(false);
+});
+
+test("#83.2 a build that was asked for and not installed is said so, and exits non-zero", async () => {
+  const m = setup();
+  await installed(m);
+  await killedUpdate(m, "before-record-removed", updateArgs(m)); // B runs and answers; the record is left
+  const p = paths(m);
+  const b = readlinkSync(p.current);
+  const other = await run(m, { action: "update", from: m.dist("0.3.0"), apply: true });
+  expect(other.code).toBe(1);
+  expect(other.text).toContain("The update has finished");
+  expect(other.text).toContain("you asked for");
+  expect(other.text).toContain("was NOT installed");
+  expect(readlinkSync(p.current)).toBe(b);
+  expect(existsSync(record(m))).toBe(false);
+  // The build that the record names is the build that was asked for: finished, and exit 0.
+  const n = setup();
+  await installed(n);
+  const next = n.dist("0.2.0");
+  await killedUpdate(n, "before-record-removed", { action: "update", from: next, apply: true });
+  const same = await run(n, { action: "update", from: next, apply: true });
+  expect(same.code, same.text).toBe(0);
+});
+
+test("#83.2 when the previous folder is gone, the update says so before it moves anything, and names the way out", async () => {
+  const m = setup();
+  const { old } = await installed(m);
+  const p = paths(m);
+  await killedUpdate(m, "wait", updateArgs(m, { from: m.dist("0.2.0", "", { broken: true }) }));
+  rmSync(old, { recursive: true, force: true });
+  const linked = readlinkSync(p.current);
+  const callsBefore = m.systemctlCalls().length;
+  const rerun = await run(m, { action: "update", from: m.dist("0.3.0"), apply: true });
+  expect(rerun.code).toBe(1);
+  expect(rerun.text).toContain("the previous version's folder");
+  expect(rerun.text).toContain("is gone");
+  expect(rerun.text).toContain("mandem service remove --consumer alpha --force");
+  expect(rerun.text).toContain("mandem service install");
+  expect(readlinkSync(p.current)).toBe(linked);
+  expect(m.systemctlCalls().length).toBe(callsBefore); // nothing was restarted or stopped
+});
+
+test("#83.3 a record without a unit and a link: remove deletes it without --force, and install, update and status all say to run remove", async () => {
+  const m = setup();
+  await installed(m);
+  await killedUpdate(m, "restart", { action: "update", from: m.dist("0.2.0"), apply: true });
+  const p = paths(m);
+  rmSync(p.unit);
+  rmSync(p.current);
+  expect(existsSync(record(m))).toBe(true);
+  for (const request of [installArgs(m), { action: "update" as const, apply: true }]) {
+    const { code, text } = await run(m, request);
+    expect(code).toBe(1);
+    expect(text, request.action).toContain("mandem service remove --consumer alpha");
+    expect(text, request.action).not.toContain("Run `mandem service install` first");
+  }
+  const status = await run(m, { action: "status" });
+  expect(status.code).toBe(1);
+  expect(status.text).toContain("UPDATE NOT FINISHED");
+  const removed = await run(m, { action: "remove", apply: true });
+  expect(removed.code, removed.text).toBe(0);
+  expect(existsSync(record(m))).toBe(false);
+  expect((await run(m, installArgs(m, { apply: false }))).code).toBe(0);
+});
+
+test("#83.4 a second update refuses while the first one's process lives, and settles once that process is gone", async () => {
+  const m = setup();
+  const { old } = await installed(m);
+  const p = paths(m);
+  await killedUpdate(m, "restart", { action: "update", from: m.dist("0.2.0"), apply: true });
+  const written = JSON.parse(readFileSync(record(m), "utf8")) as { owner: { pid: number; start: string } };
+  expect(typeof written.owner.pid).toBe("number");
+  // The record names the process that wrote it. While that process lives, nothing else touches the update.
+  const owner = written.owner.pid;
+  const lives = (pid: number) => (pid === owner ? written.owner.start : undefined);
+  for (const request of [{ action: "update" as const, apply: true }, { action: "status" as const }]) {
+    const result = await run(m, request, { processStart: lives });
+    if (request.action === "update") {
+      expect(result.code).toBe(1);
+      expect(result.text).toContain(`still running (process ${owner}`);
+      expect(readlinkSync(p.current)).not.toBe(old); // not undone
+    } else expect(result.text).toContain(`process ${owner} is still running`);
+  }
+  expect((await run(m, { action: "remove", apply: true, force: true }, { processStart: lives })).text).toContain("still running");
+  // The same pid with another start time is another process: the record is settled.
+  const reused = await run(m, { action: "update", apply: true }, { processStart: () => "another-start" });
+  expect(reused.code, reused.text).toBe(1);
+  expect(readlinkSync(p.current)).toBe(old);
+});
+
+test("#83.5 install restarts an active unit that runs another build, and does not claim that enable --now does it", async () => {
+  const m = setup();
+  const args = installArgs(m, { apply: true });
+  await run(m, args);
+  const wanted = m.running()!;
+  m.runAs("1".repeat(64)); // active, but another build runs
+  const plan = await run(m, { ...args, apply: false });
+  expect(plan.text).toContain("run: systemctl --user restart mandem-alpha.service");
+  const again = await run(m, args);
+  expect(again.code, again.text).toBe(0);
+  expect(m.running()).toBe(wanted);
+  expect(m.systemctlCalls().at(-1)).toBe("--user restart mandem-alpha.service");
+  // A unit that is not active is started, not restarted.
+  const n = setup();
+  const first = installArgs(n, { apply: true });
+  await run(n, first);
+  n.crash();
+  rmSync(join(n.root, "control", "active"));
+  const started = await run(n, { ...first, apply: false });
+  expect(started.text).toContain("run: systemctl --user enable --now mandem-alpha.service");
+  expect(started.text).not.toContain("systemctl --user restart");
+});
+
+test("#83.7 the record and the backups sit beside the database the unit names, whatever XDG_STATE_HOME says to the update", async () => {
+  const m = setup();
+  const { db } = await installed(m);
+  const p = paths(m);
+  const elsewhere = join(m.root, "other-state");
+  mkdirSync(elsewhere);
+  const { code, text } = await run(m, updateArgs(m), { env: { ...m.env, XDG_STATE_HOME: elsewhere } });
+  expect(code, text).toBe(0);
+  expect(readdirSync(join(p.state, "backups"))).toHaveLength(1);
+  expect(readdirSync(elsewhere)).toEqual([]);
+  expect(db.startsWith(p.state)).toBe(true);
+  // An interrupted update there is found from the other environment too.
+  const n = setup();
+  await installed(n);
+  await killedUpdate(n, "restart", { action: "update", from: n.dist("0.2.0"), apply: true });
+  const status = await run(n, { action: "status" }, { env: { ...n.env, XDG_STATE_HOME: join(n.root, "nowhere") } });
+  expect(status.text).toContain("UPDATE NOT FINISHED");
 });
 
 test("the real command line prints a plan and exits 0, and status of a service that is not installed exits 1", async () => {

@@ -270,6 +270,23 @@ test("a kept wake that cannot be cleared after its prompt is cleared later witho
   expect(f.herdr.prompts).toHaveLength(2);
 });
 
+test("an older kept row is not prompted again after a live prompt for a newer message could not clear it", async () => {
+  const f = setup();
+  f.herdr.setDown(true);
+  await f.post(f.dispatcher, message("1")); // the row is kept for message 1
+  f.herdr.setDown(false);
+  f.state.removeFails = true;
+  await f.post(f.dispatcher, message("2")); // the live prompt covers message 1 too; the row cannot be cleared
+  expect(f.herdr.prompts).toHaveLength(1);
+  await f.dispatcher.retryPending();
+  await f.dispatcher.retryPending();
+  expect(f.herdr.prompts).toHaveLength(1); // no repeat
+  f.state.removeFails = false;
+  await f.dispatcher.retryPending();
+  expect(f.herdr.prompts).toHaveLength(1);
+  expect(f.db.query<{ messages: number }, []>("SELECT messages FROM session_wakes").all()).toEqual([]);
+});
+
 test("a wake kept while a retry pass is running is retried by one more pass, not left for the next reconnect", async () => {
   const f = setup({ registered: { eng: { paneId: "w1:p1" }, qa: { paneId: "w2:p1" } }, agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }, { paneId: "w2:p1", kind: "codex", status: "idle", name: "qa" }] });
   f.herdr.setDown(true);

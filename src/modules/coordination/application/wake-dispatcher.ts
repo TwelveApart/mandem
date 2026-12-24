@@ -59,9 +59,15 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
   let rerun = false;
   /** The newest message of a session that needs no prompt (it was prompted, or read) whose row the database could not clear. */
   const settled = new Map<string, string>();
+  /** Message ids are numbers in text. A row whose newest message is not newer than the settled one needs no prompt. */
+  function coveredBySettled(topic: string, id: string): boolean {
+    const done = settled.get(topic);
+    if (done === undefined) return false;
+    return /^\d+$/u.test(done) && /^\d+$/u.test(id) ? BigInt(id) <= BigInt(done) : id === done;
+  }
   async function clear(topic: string, id: string): Promise<void> {
     try { await store.remove(topic, id); settled.delete(topic); }
-    catch (error) { settled.set(topic, id); problem(`Could not clear the wake for ${topic}`, error); }
+    catch (error) { if (!coveredBySettled(topic, id)) settled.set(topic, id); problem(`Could not clear the wake for ${topic}`, error); }
   }
   const problem = (text: string, error: unknown) => options.onProblem?.(`${text}: ${error instanceof Error ? error.message : String(error)}`);
   /** Wakes whoever `wakeRoute` says, or nobody. Throws a reason when the wake failed, PossiblyDelivered when the prompt timed out. */
@@ -89,7 +95,7 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
       const session = wake.topic.slice(prefix.length);
       try {
         // A prompt already went out for this very message and only the clearing failed: clear again, never prompt again.
-        if (settled.get(wake.topic) === wake.lastId || await messages.unacknowledgedSince(wake.topic, wake.firstId, session) === 0) { await clear(wake.topic, wake.lastId); continue; }
+        if (coveredBySettled(wake.topic, wake.lastId) || await messages.unacknowledgedSince(wake.topic, wake.firstId, session) === 0) { await clear(wake.topic, wake.lastId); continue; }
         await deliver(wake.topic, wake.lastId, wake.urgent, wake.messages);
       } catch (error) {
         if (error instanceof PossiblyDelivered) {

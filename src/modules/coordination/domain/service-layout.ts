@@ -22,12 +22,25 @@ export interface ServiceLayout {
   readonly current: string;
   readonly stateFolder: string;
   readonly database: string;
-  readonly backups: string;
   readonly configFolder: string;
   readonly launchFile: string;
-  /** Written before an update changes anything and removed when it has succeeded or the return has completed. */
-  readonly updateRecord: string;
   readonly journalCommand: string;
+}
+
+/**
+ * The folder that holds a consumer's database also holds its backups and the record of an unfinished update, so every
+ * command finds them from the database that the unit names, whatever its own environment says about the state folder.
+ */
+export interface StateFolders {
+  readonly folder: string;
+  readonly backups: string;
+  /** Written before an update changes anything and removed when it has succeeded or the return has completed. */
+  readonly record: string;
+}
+
+export function stateFolders(database: string): StateFolders {
+  const folder = dirname(database);
+  return { folder, backups: join(folder, "backups"), record: join(folder, "update.json") };
 }
 
 /** A value from the environment, where an empty one counts as not set. */
@@ -48,9 +61,9 @@ export function serviceLayout(env: ServiceEnvironment, name: string): ServiceLay
   return {
     name, unitName, unitFolder: join(config, "systemd", "user"), unitFile: join(config, "systemd", "user", unitName),
     versions: join(data, "mandem", "versions"), current: join(data, "mandem", "consumers", name, "current"),
-    stateFolder, database: join(stateFolder, "coordination.sqlite"), backups: join(stateFolder, "backups"),
+    stateFolder, database: join(stateFolder, "coordination.sqlite"),
     configFolder: join(config, "mandem", "consumers", name), launchFile: join(config, "mandem", "consumers", name, "launch.json"),
-    updateRecord: join(stateFolder, "update.json"), journalCommand: `journalctl --user -u ${unitName}`,
+    journalCommand: `journalctl --user -u ${unitName}`,
   };
 }
 
@@ -191,11 +204,15 @@ export function versionFromOutput(output: string): string {
 /** What an update writes before it changes anything, so a rerun knows how to finish it or go back. */
 export interface UpdateRecord {
   readonly startedAt: string;
+  /** "started" until the restart has returned; a launch-file-only update can only be told finished from "restarted". */
+  readonly phase: "started" | "restarted";
+  /** The process that runs the update. While it lives, nobody else settles the record. */
+  readonly owner: { readonly pid: number; readonly start: string };
   readonly port: number;
   readonly previous: { readonly target: string; readonly sha256?: string };
   readonly next: { readonly target: string; readonly sha256: string };
   /** When the update replaces the launch file: where it is, and its text before, which goes back with the version. */
-  readonly launchFile: { readonly replaced: boolean; readonly path?: string; readonly previousText?: string };
+  readonly launchFile: { readonly replaced: boolean; readonly path?: string; readonly previousText?: string; readonly newSha256?: string };
   readonly backup?: string;
   readonly schemaBefore?: string;
 }
@@ -219,13 +236,16 @@ export function parseUpdateRecord(text: string, where: string): UpdateRecord {
   const previousSha = optional(previous.sha256);
   const previousText = typeof launch.previousText === "string" ? launch.previousText : undefined;
   const launchPath = optional(launch.path);
+  const newSha = optional(launch.newSha256);
+  const owner = object(root.owner);
+  if ((root.phase !== "started" && root.phase !== "restarted") || typeof owner.pid !== "number") bad();
   const backup = optional(root.backup);
   const schemaBefore = optional(root.schemaBefore);
   return {
-    startedAt: string(root.startedAt), port: root.port as number,
+    startedAt: string(root.startedAt), phase: root.phase as "started" | "restarted", owner: { pid: owner.pid as number, start: string(owner.start) }, port: root.port as number,
     previous: { target: string(previous.target), ...(previousSha ? { sha256: previousSha } : {}) },
     next: { target: string(next.target), sha256: string(next.sha256) },
-    launchFile: { replaced: launch.replaced === true, ...(launchPath ? { path: launchPath } : {}), ...(previousText === undefined ? {} : { previousText }) },
+    launchFile: { replaced: launch.replaced === true, ...(launchPath ? { path: launchPath } : {}), ...(newSha ? { newSha256: newSha } : {}), ...(previousText === undefined ? {} : { previousText }) },
     ...(backup ? { backup } : {}), ...(schemaBefore ? { schemaBefore } : {}),
   };
 }

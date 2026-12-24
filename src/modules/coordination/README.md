@@ -105,11 +105,21 @@ mandem service remove --consumer alpha --apply
   backup by hand: stop the unit, copy the backup over the database, delete the `-wal` and `-shm` files, start the
   unit. Restoring loses what was written after the backup. If the previous version does not come back either, the
   unit is left stopped and the record stays.
-- **An update that was interrupted** (a closed terminal, a power cut, Ctrl-C) leaves `update.json`. `status` says
-  UPDATE NOT FINISHED. Running `mandem service update --consumer NAME` again (no `--from` needed) settles it first,
-  printing a plan like any other: when the new build runs and answers it deletes the record and says the update
-  finished; otherwise it puts the previous version back, as above, exits non-zero, and says to run the update again to
-  retry. `install` refuses while a record exists, and `remove` refuses unless `--force`, which also deletes it.
+- **An update that was interrupted** (a closed terminal, a power cut, Ctrl-C) leaves `update.json`, beside the
+  database the unit names (the backups are there too). It holds the previous and the new build, the old launch
+  file, the backup, the phase (`started`, then `restarted`), and the process that runs the update. `status` says
+  UPDATE NOT FINISHED, or UPDATE RUNNING while that process still lives; `update`, `install` and `remove` refuse
+  while it lives. Running `mandem service update --consumer NAME` again (no `--from` needed) settles an unfinished
+  update first, printing a plan like any other: when the new build is linked, runs and answers, with the new launch
+  file in place (and, for an update that only changed the launch file, the restart done), it deletes the record and
+  says the update finished; otherwise it puts the previous version back, as above, exits non-zero, and says to run
+  the update again to retry. A build given with `--from` that is not that update's build is not installed by
+  settling, and the command says so and exits non-zero. If the previous folder is gone and the new version does not
+  run, it says so first; the way out that keeps the database is `remove --force`, then `install` with a good build.
+  A record with no unit and no link is deleted by `remove`, without `--force`. With a unit or a link, `install` refuses
+  and `remove` refuses unless `--force`, which also deletes the record.
+- **Install on a running unit.** `enable --now` leaves a unit that already runs alone, so `install` restarts an active
+  unit that does not run the build it installs.
 - **Folders.** The plan lists every folder it creates, parents included. A folder that exists is never changed (a
   link to a folder counts as a folder); a private folder that exists with a looser mode is reported in the plan and
   left as it is, and the plan says which `chmod` to run.
