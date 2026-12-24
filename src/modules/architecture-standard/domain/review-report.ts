@@ -34,7 +34,12 @@ const findingLabels = ["Severity", "Evidence", "Counts", "Counts reason", "Locat
 type FindingLabel = (typeof findingLabels)[number];
 const textLabels: readonly FindingLabel[] = ["Counts reason", "Location", "Consequence", "Fix"];
 const commitPattern = /^[0-9a-f]{40}$/u;
-const labelPattern = new RegExp(`^\\s*(${findingLabels.join("|")}):`, "u");
+/**
+ * A finding label, however it is dressed: behind indentation, a list number, a bullet, a quote or a heading marker, and
+ * in bold, italics or code. Free text may not contain one, and neither may a continued value, so a finding that was
+ * written in a slightly different form is refused and never dropped without a word.
+ */
+const labelPattern = new RegExp(`^[\\s>*+\\-_#\`]*(?:\\d+[.)]\\s*)?[*_\`]*(${findingLabels.join("|")})[*_\`]*:`, "iu");
 
 function refuse(line: number, message: string): never {
   throw new IndependentReviewError(`the review report is not in the required form (line ${line}): ${message}`);
@@ -60,7 +65,7 @@ function headerValue(lines: readonly string[], index: number, label: string, all
 
 interface FindingDraft {
   readonly number: number;
-  readonly summary: string;
+  summary: string;
   readonly values: Map<FindingLabel, string>;
 }
 
@@ -139,9 +144,18 @@ export function parseReviewReport(text: string): ReviewReport {
         last = label;
         continue;
       }
-      if (/^ {4,}\S/u.test(line) && last !== undefined && textLabels.includes(last)) {
-        draft.values.set(last, `${draft.values.get(last) ?? ""} ${line.trim()}`.trim());
-        continue;
+      if (/^ {4,}\S/u.test(line)) {
+        const dressed = labelPattern.exec(line);
+        if (dressed && last === undefined) refuse(index + 1, `"${dressed[1]}:" looks like a label of finding ${draft.number}, but a label is indented by exactly three spaces. Indent it so, or leave it out of the summary.`);
+        if (dressed && last !== undefined) refuse(index + 1, `"${dressed[1]}:" is a finding label inside the value of ${last}, so the finding it belongs to would be absorbed into finding ${draft.number}. Write each finding as its own numbered block, or leave the label out of the value.`);
+        if (last === undefined) {
+          draft.summary = `${draft.summary} ${line.trim()}`;
+          continue;
+        }
+        if (textLabels.includes(last)) {
+          draft.values.set(last, `${draft.values.get(last) ?? ""} ${line.trim()}`.trim());
+          continue;
+        }
       }
       if (/^ /u.test(line)) refuse(index + 1, `finding ${draft.number}: indent each label by exactly three spaces, and continue a long value on lines indented four or more spaces.`);
       break;
@@ -150,7 +164,7 @@ export function parseReviewReport(text: string): ReviewReport {
   }
   for (let rest = index; rest < lines.length; rest += 1) {
     const found = labelPattern.exec(lines[rest] ?? "");
-    if (found) refuse(rest + 1, `"${found[1]}:" is a finding label, but it is outside a finding. Write every finding as a numbered block in the required form, or leave the label out of the free text.`);
+    if (found) refuse(rest + 1, `"${found[1]}:" is a finding label, but it is outside a finding, so the finding it belongs to would be dropped. Write every finding as a numbered block in the required form, or leave the label out of the free text.`);
   }
   return { verdict: choice(verdicts, verdict) ?? "clean", reviewed, review: choice(reviewKinds, review) ?? "first", findings };
 }
@@ -169,6 +183,12 @@ export function findingsNeedingIssues(findings: readonly ReviewFinding[]): reado
   return findings.filter((finding) => !blocks(finding));
 }
 
+function readCount(findings: readonly ReviewFinding[]): string {
+  if (findings.length === 0) return "No findings were read.";
+  const numbers = findings.map((finding) => finding.number).join(", ");
+  return `${findings.length} ${findings.length === 1 ? "finding was" : "findings were"} read (${numbers}).`;
+}
+
 /** Refuses a report whose own `Verdict:` line is not the verdict that its findings give. */
 export function assertReportConsistent(report: ReviewReport): void {
   const derived = deriveVerdict(report.findings);
@@ -177,6 +197,6 @@ export function assertReportConsistent(report: ReviewReport): void {
   throw new IndependentReviewError(
     forcing
       ? `the report says Verdict: ${report.verdict}, but finding ${forcing.number} is a ${forcing.severity} that counts, so the verdict is changes-required. Fix the verdict line, or rate the finding again if it is wrong.`
-      : `the report says Verdict: ${report.verdict}, but no finding that counts is a blocker or major, so the verdict is clean. Fix the verdict line, or rate a finding again if it is wrong.`,
+      : `the report says Verdict: ${report.verdict}, but no finding that counts is a blocker or major, so the verdict is clean. ${readCount(report.findings)} Check that none is missing before changing the verdict, and rate a finding again if it is wrong.`,
   );
 }

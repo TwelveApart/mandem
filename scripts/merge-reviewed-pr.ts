@@ -59,8 +59,8 @@ export async function mergeReviewedPullRequest(target: MergeTarget, gh: GhClient
   }
   const findings = decideFindings(report, links);
   if (!findings.allowed) throw new ReviewCommandError(`not merged: ${findings.reason}`, 1);
-  for (const link of links) await assertIssue(gh, target.repository, link.issue);
-  const commitBody = mergeBody(report, links);
+  for (const link of links) await assertIssue(gh, target.repository, link.issue, facts.closingIssues);
+  const commitBody = mergeBody(facts.title, report, links);
   const merged = await gh.run(["pr", "merge", String(target.pullRequest), "--repo", target.repository, "--merge", "--match-head-commit", target.head, ...(commitBody === undefined ? [] : ["--body", commitBody])]);
   if (merged.exitCode !== 0) throw new ReviewCommandError(`pull-request merge failed: ${failure(merged)}`, 2);
 }

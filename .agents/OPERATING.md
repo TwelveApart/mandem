@@ -206,15 +206,15 @@ Every finding that does not block needs an issue before the merge: each `minor`,
 `Counts: no`, even a `blocker`, so that an old serious fault is not lost under a clean verdict. File
 the issues (one issue may hold several findings), and give each finding's link to the merge command
 with `--finding-issue <finding number>=<issue link>`, once for each finding. The merge commit lists the
-links.
+links, after the pull request's title, without the findings' own words.
 
 Merge through `bun run pr:merge:reviewed -- --repository TwelveApart/mandem --pull-request <number> --head
 <full-sha> [--finding-issue <n>=<issue link> ...]`. The command checks that the pull request is open, targets `main` and is still at that
 head. It reads the newest `independent-review` status on that head and merges only when it is
 `success`, using GitHub's `--match-head-commit`. It also reads the review comment that the status links
 to, and merges only when the comment is in the typed form, its text still has the digest it was
-recorded with, the report reviewed this head, and every finding that does not block has an issue that
-exists. A comment in the old form is refused, and the review is recorded again. A missing, pending,
+recorded with, the report reviewed this head, and every finding that does not block has an open issue
+of this repository that exists and that the pull request does not close. A comment in the old form is refused, and the review is recorded again. A missing, pending,
 error, failed, unreadable or untyped status or comment
 refuses, and the message says what to do next. GitHub also refuses the merge until
 `repository-quality` passes on that head. Once the operator has applied the ruleset in `repositoryRuleset`,
