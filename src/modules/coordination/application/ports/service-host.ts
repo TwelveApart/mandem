@@ -24,6 +24,10 @@ export interface HealthAnswer {
 
 export interface ServiceHost {
   readonly platform: string;
+  /** This process, so an update can write down who runs it. */
+  readonly pid: number;
+  /** When the process with this id started, or undefined when none runs. The same id with another start time is another process. */
+  processStart(pid: number): string | undefined;
   readonly env: ServiceEnvironment;
   // Files.
   /** What is at the path, following links. */

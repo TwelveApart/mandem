@@ -214,3 +214,19 @@ test("killed at any moment between the record and the link, the rerun leaves the
   expect(linked(one)).toBe(old);
   expect(existsSync(record(one))).toBe(false);
 }, 180_000);
+
+test("a second update while the first one's process lives refuses, and the first one finishes undisturbed (#83.4)", async () => {
+  const one = await home();
+  await installedOld(one);
+  writeFileSync(join(one.control, "delay-restart-1"), "2");
+  const first = start(one, ["update", "--consumer", "alpha", "--from", newDist, "--apply"]);
+  await until("the first update is restarting", () => calls(one, "restart") === 1 && existsSync(record(one)));
+  const second = await update(one, undefined);
+  expect(second.code, second.text).toBe(1);
+  expect(second.text).toContain(`still running (process ${first.pid}`);
+  const status = await mandem(one, ["status", "--consumer", "alpha"]);
+  expect(status.text).toContain("UPDATE RUNNING");
+  expect(await first.exited).toBe(0);
+  expect(await running(one)).toBe(sums().next);
+  expect(existsSync(record(one))).toBe(false);
+}, 180_000);
