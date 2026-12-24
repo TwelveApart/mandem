@@ -300,7 +300,21 @@ Nothing was started, stopped or changed. The one real server was untouched.
    install|update|remove|status --consumer NAME`. `install`, `update` and `remove` first print what they will
    do (the files they write, the unit text, the commands they run, and the backup they take) and change
    nothing until they are run again with `--apply`. `status` only reads. This is the smaller version: rollback
-   by command, `remove --delete-data` and the backup comparison are #63's (rule 9).
+   by command, `remove --delete-data` and the backup comparison are #63's (rule 9). `service` commands print
+   text, not JSON, and exit non-zero when they refuse or fail.
+   - **The printed plan is complete.** It lists, in order: the checks it made and their results; every folder it
+     would create (with its mode); every file it would copy (source, destination, mode, SHA-256); every file it
+     would write (path, mode, and the whole text of the unit); every link it would move (path, old target, new
+     target); every command it would run (`systemctl --user ...`, exactly as run); the database backup (source,
+     destination); and, for `update`, the wait for health and what happens if it fails. A step already in place is
+     listed as "already in place" and not run, so a second `install` prints "Nothing to change". The same code
+     that prints a step runs it, so the plan cannot differ from what `--apply` does. The one thing the plan
+     runs before `--apply` is `DIST/mandem-server --version`, which reads the operator's own build and changes
+     nothing; the plan says so.
+   - **Paths.** All from `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME` (defaults under `$HOME`). Versions
+     are shared: `$XDG_DATA_HOME/mandem/versions/<version>-<hash>/`. `current` is per consumer, so one consumer
+     updates without the other: `$XDG_DATA_HOME/mandem/consumers/NAME/current`, and the unit's `ExecStart` goes
+     through it. The database, `0600` in a `0700` folder, is `$XDG_STATE_HOME/mandem/consumers/NAME/`.
    - `install --from DIR --port N [--launch-config FILE | --no-launch] [--herdr-command PATH]
      [--herdr-socket PATH]`: copies `mandem` and `mandem-server` from a built `dist` folder to
      `$XDG_DATA_HOME/mandem/versions/<version>-<hash>/`, where `<version>` is what `mandem-server --version`
@@ -314,7 +328,12 @@ Nothing was started, stopped or changed. The one real server was untouched.
      `UMask=0077`; logs go to the journal (`journalctl --user -u mandem-NAME`, printed by `install`). The
      Herdr command is found at install time from `--herdr-command`, then `HERDR_BIN_PATH`, then `PATH`, and
      written as an absolute path, because a unit's `PATH` does not hold it. When none is found, `install`
-     stops and says to pass `--herdr-command` or `--no-herdr`.
+     stops and says to pass `--herdr-command` or `--no-herdr` (which writes `--no-herdr` in the unit, and is
+     refused together with a launch file, because a launching service needs Herdr).
+   - `install` on a consumer that is already installed with the same input changes nothing. With different input
+     (another port, Herdr command, launch file or dist) it refuses and points to `update` or `remove`. Before it
+     writes anything it refuses a port or database that another `mandem-*.service` unit names, and a port that
+     cannot be bound now.
    - Boot without a login needs `loginctl enable-linger`. `install` and `status` read `Linger=` and print the
      command if it is `no`; they do not change it.
    - `update --from DIR`, in this order, each step printed in the plan:
@@ -322,7 +341,8 @@ Nothing was started, stopped or changed. The one real server was untouched.
      2. Take an SQLite backup with `VACUUM INTO`, which is safe while the service runs, to
         `$XDG_STATE_HOME/mandem/consumers/NAME/backups/coordination-<UTC time>-<old version>.sqlite`, and
         record a digest of the database's schema (`sqlite_master`). The `DATABASE.owner` file is never copied.
-     3. Validate the launch file again with the service's own loader.
+     3. Validate the launch file again with the service's own loader. `update --launch-config FILE` replaces the
+        installed copy; without it the installed copy is validated and kept.
      4. Install the new version beside the old, move `current` to it (replacing the link in one rename), and
         restart the unit.
      5. Wait up to 30 seconds for the service to answer `/health` with its database working. The service is
@@ -425,42 +445,51 @@ The builder installs nothing. After part 4 merges, these steps are for the coord
 the operator. Do not stop or restart the real Herdr server to test reconnecting: that ends every agent.
 
 1. Build the merged `main` (`bun run build`) and note the commit. Expect `dist/mandem` and
-   `dist/mandem-server`.
-2. Pick the second consumer's name and a free port that is not 8991. `ss -ltn` shows nothing on that
-   port.
-3. Run `mandem service install --consumer NAME --port N --from dist` with no `--apply`, and have the
-   operator read the plan. Expect a list of files and the unit text, and nothing written.
-4. Check `loginctl show-user "$USER" -p Linger`. Expect `Linger=yes`; if `no`, the operator runs
-   `loginctl enable-linger`.
-5. Run it again with `--apply`. Expect `systemctl --user is-active mandem-NAME` to say `active`.
-6. Run `MANDEM_COORD_URL=http://127.0.0.1:N mandem health`. Expect `ok: true` and `herdr: "connected"`.
-7. Prove the disconnected state without touching the real Herdr: start a second throwaway service with
-   `--herdr-socket` set to a path that does not exist. Expect `ok: false`, 503 and `server_not_running`;
-   stop it afterwards with its own unit name.
+   `dist/mandem-server`. `dist/mandem-server --version` prints the version the folder will be named for.
+2. Pick the second consumer's name and a free port that is not 8991. `ss -ltn` shows nothing on that port.
+   Write the launch file for the consumer (profiles by name), or decide on `--no-launch`.
+3. Run `mandem service install --consumer NAME --port N --from dist --launch-config FILE` (or `--no-launch`)
+   with no `--apply`, and have the operator read the plan. Expect: the checks (version, launch profiles, the
+   Herdr command as an absolute path, no other unit on the port or database, linger, journal), every folder,
+   copy, write (with the whole unit text), link and `systemctl --user` command, and "Nothing was changed".
+   Expect nothing written: `ls ~/.config/systemd/user` shows no `mandem-NAME.service`.
+4. If the plan says linger is off, the operator runs `loginctl enable-linger "$USER"` once. Expect
+   `loginctl show-user "$USER" -p Linger` to say `Linger=yes`. Mandem never changes it.
+5. Run the same command with `--apply`. Expect each step as `done:` and "The service answers on port N".
+   `systemctl --user is-active mandem-NAME` says `active`. Run it once more: expect "Nothing to change."
+6. Run `mandem service status --consumer NAME` and `MANDEM_COORD_URL=http://127.0.0.1:N mandem health`.
+   Expect `ok: true` and `herdr: connected`. `mandem health` on a service whose Herdr is away prints the
+   answer with its reason and exits non-zero.
+7. Prove the disconnected state without touching the real Herdr: install a second throwaway consumer with
+   `--herdr-command` set to a script that prints `{"running":false}` for `status server --json`, on its own port,
+   then `status` it. Expect `herdr: disconnected` and HTTP 503; remove it afterwards with its own name
+   (`mandem service remove --consumer NAME2 --apply`).
 8. Confirm the existing consumer is unchanged: its health on 8991 and its labels before and after.
 9. Register one real session of the second consumer with its pane, post a message to it, and expect the
    agent to be prompted and the message to stay until acknowledged.
-10. Have the operator log out and in, or reboot at a convenient time. Expect the unit `active` and health
-    `ok: true` without anyone starting anything.
-11. Rehearse an update: build again, run `service update --apply` (step 13 first). Expect a backup file, a new
-    version folder, `current` moved, and the service ready. Then rehearse the failure: update from a `dist`
-    folder whose `mandem-server` exits at once (a scratch copy made for the purpose). Expect the old version
-    back, a non-zero exit, and the message naming the backup and the restore commands.
-12. Rehearse a launch on a pane the coordinating session creates for the purpose, in a scratch worktree,
+10. Have the operator log out and in, or reboot at a convenient time. Expect the unit `active` and `status`
+    showing `ok true` without anyone starting anything.
+11. Before every update run `mandem service status --consumer NAME` and `mandem launches`: expect no
+    `starting` row; if there is one, wait, or have the operator decide on `--force`.
+12. Rehearse an update: build again, run `service update --consumer NAME --from dist` (plan), read it, then
+    `--apply`. Expect a backup file in `$XDG_STATE_HOME/mandem/consumers/NAME/backups/`, a new folder in
+    `versions/`, `current` moved, and "now runs". Then rehearse the failure: update from a scratch `dist`
+    folder whose `mandem-server --version` works and whose `serve` exits at once. Expect the old version back,
+    a non-zero exit, and the message naming the backup and the restore commands. Never run the restore
+    commands unless the operator decides to.
+13. Rehearse a launch on a pane the coordinating session creates for the purpose, in a scratch worktree,
     never on a pane that holds a working agent: `mandem launch` with a harmless profile. Expect `confirmed`,
     the agent named like the session, and `mandem launches` showing the row. Then close the pane and run
     `mandem launch release`; expect it to be refused until the deadline has passed, then to succeed.
-13. Before every update, run `mandem launches`. Expect no `starting` row; if there is one, wait,
-    or have the operator decide on `--force`.
 14. Hand the consumer its URL and name: `MANDEM_COORD_URL`, and `mandem[NAME]:` for labels.
 
 - [x] 4a: #77, then the fake Herdr down and up, then the failing tests for rules 1 to 4.
 - [x] 4a: rules 1 to 4: no environment, connection state and probe, pending wakes, honest health.
 - [x] 4a: failing tests for rules 5 and 6, then the consumer name, port, database and label owner.
-- [ ] 4b: failing tests for rule 7 (the unit generator, the version layout, the service manager fake), then
-  `install`, `update` with the backup and the automatic return, `remove` and `status`.
-- [ ] 4b: failing tests for rule 8 (the launch file at install, the other-unit check, the restart guard),
-  then the code, the README, and the live steps.
+- [x] 4b: rule 7: the unit generator, the version layout, the fake systemctl, then `install`, `update` with the
+  backup and the automatic return, `remove` and `status`.
+- [x] 4b: rule 8: the launch file at install, the other-unit check, the restart guard, the README, the live steps.
+- [x] 4b: the leftovers of #79 (small wake and refusal edges).
 - [x] 4a: README and plan update for the service.
 - [x] 4b plan: the smaller version written, and the note on #63 with what moved there.
 
