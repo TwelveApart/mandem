@@ -3,6 +3,12 @@
 Mandem orchestrates bounded agent sessions through durable, observable, deterministic workflows.
 Reduce the operator's cognitive load with plain language, concise output, and explicit outcomes.
 
+Mandem is part of the TwelveApart organization, and it is the system that runs delivery: it launches
+and coordinates agent sessions. Before starting work that may belong in another TwelveApart
+repository, read the [organization page](https://github.com/TwelveApart/.github-private/blob/main/profile/README.md),
+or run `gh api repos/TwelveApart/.github-private/contents/profile/README.md --jq .content | base64 -d`.
+The page is private to organization members. If you cannot open it, continue without it.
+
 ## Vendor-neutral agent policy
 
 Repository behavior must not depend on one agent vendor's instruction file. Keep shared policy,
