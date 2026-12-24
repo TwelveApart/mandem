@@ -3,6 +3,7 @@ import {
   blockedBy, endAgentThenRelease, LaunchRefused, LaunchUncertain, recoveryFor, refusalBeforeReserve, releaseProblem, sessionNameProblem,
   type LaunchRequest, type LaunchRow,
 } from "../domain/launches";
+import { agentInPane, foreignNote } from "../domain/live-agents";
 import type { LaunchHerdr, LaunchPolicy, LaunchRegistry } from "./ports/launch-effects";
 import type { LaunchStore } from "./ports/launch-store";
 
@@ -73,7 +74,8 @@ export function createLauncher(options: { store: LaunchStore; herdr: LaunchHerdr
       if (held) throw new LaunchRefused(blockedBy(held, { session: request.session, stream, pane: request.pane }));
       const spec = await policy.prepare({ ...request, stream });
       const [server, pane, registrations] = await Promise.all([herdr.readServer(), herdr.readPane(request.pane), registry.registrations(request.session, stream)]);
-      const refusal = refusalBeforeReserve(request, spec, server, pane, registrations);
+      const open = (await store.list()).filter((launch) => launch.state !== "released");
+      const refusal = refusalBeforeReserve(request, spec, server, pane, registrations, open);
       if (refusal) throw new LaunchRefused(refusal);
       const reservedAt = now();
       const reserved = await store.reserve({
@@ -101,8 +103,8 @@ export function createLauncher(options: { store: LaunchStore; herdr: LaunchHerdr
         const row = await withSaneClock(found);
         const server = await herdr.readServer();
         if (row.state === "confirmed") {
-          const present = server.agents.some((agent) => agent.paneId === row.pane);
-          return present ? { row, adopted: false, reason: `already confirmed; if its work is finished, ${endAgentThenRelease(row.pane)}` }
+          const present = agentInPane(server, row.pane);
+          return present ? { row, adopted: false, reason: `already confirmed; if its work is finished, ${endAgentThenRelease(row.pane)}.${foreignNote(present)}` }
             : { row, adopted: false, reason: `The launch is confirmed but pane ${row.pane} is empty. If the agent is gone, release the launch` };
         }
         if (row.state !== "uncertain") throw new LaunchRefused(`The launch for ${session} is ${row.state}; wait for it, or restart the service to settle it`);
@@ -125,11 +127,12 @@ export function createLauncher(options: { store: LaunchStore; herdr: LaunchHerdr
         if (!input.confirmNoAgent) throw new LaunchRefused("Releasing a launch needs the confirmation that no agent runs in its pane");
         const found = await store.get(session);
         if (!found || found.state === "released") throw new LaunchRefused(`There is no open launch for ${session}`);
+        if (found.state === "starting") throw new LaunchRefused(`The launch for ${session} is starting; wait for it to finish, or for a restart to settle it`);
         const row = await withSaneClock(found);
         const problem = releaseProblem(row, await herdr.readServer(), now());
         if (problem) throw new LaunchRefused(problem);
         await registry.clearPane(session, row.pane);
-        const released = await store.move(row.id, ["uncertain", "confirmed"], "released", "released after the pane was found empty");
+        const released = await store.move(row.id, [row.state], "released", "released after the pane was found empty");
         if (!released) throw new LaunchRefused(`The launch for ${session} is ${row.state} and cannot be released`);
         return released;
       });

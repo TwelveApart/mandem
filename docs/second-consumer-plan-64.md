@@ -16,8 +16,11 @@ pane commands. Nothing was prompted, renamed, closed or moved.
 
 - `herdr pane list` and `herdr agent list` with no `--workspace` list every workspace on the server.
   Both answer `{ "id", "result": { "type", "panes" | "agents" } }`.
-- Pane IDs are workspace-qualified (`w3J:p4`). Closed pane IDs are not reused. A moved pane gets a
-  new ID, so a stored pane ID can go stale, and it then fails instead of reaching another agent.
+- Pane IDs are workspace-qualified (`w3J:p4`). In the read-only checks of Herdr 0.9.0, a closed pane's ID was not given to a later pane. That is
+  observed, not promised: nothing in Herdr's documentation says it, and I did not test a Herdr restart. A moved
+  pane gets a new ID, so a stored pane ID can go stale. Mandem does not rely on non-reuse for safety: a wake
+  trusts the registered pane, so if an ID were reused it would prompt whatever agent sits there. That is why a
+  release clears the registered pane, and why a launch refuses an agent it cannot tie to its pane.
 - An agent record has `pane_id`, `workspace_id`, `agent` (`claude` or `codex` here), `agent_status`
   (`idle`, `working`, `done`, `blocked`, `unknown`), `agent_session`, `terminal_title` and an optional
   `name` and `interactive_ready`. A pane that holds no agent has no `agent` and status `unknown`.
@@ -40,7 +43,7 @@ pane commands. Nothing was prompted, renamed, closed or moved.
   fail the wake. None fails it only for a `stream.need`, a stale registered pane, or an owned pane that
   lost its agent; a session that only polls its inbox is not failing. Failures count in `/health`. Entries that the case does not name cannot change the answer.
 - **A registered pane is trusted, and that is a risk.** The wake prompts whichever agent is in the
-  registered pane, even if its name is not the session's. Herdr never reuses a pane ID, so a stale ID
+  registered pane, even if its name is not the session's. Herdr was not seen to reuse a pane ID (observed, not promised), so a stale ID
   fails. But a person can start another agent in a live pane, and the wake then prompts it. The stream
   monitor reports that as an identity mismatch; the wake does not refuse it. Refusing would make a wake
   depend on a name that an unnamed agent does not have.
@@ -115,7 +118,9 @@ into rules 1 to 3, 5 and 6. They replace the first version.
    launch holds the stream, session, pane or worktree, that no live agent has the name or sits in the
    pane, and the session registry: when any registered session, the requested one or any other bound to the
    same stream, has a live agent, found by its registered pane or by its name when it has no pane, the
-   launch is refused, however that session was started. A launch is also refused while Herdr's listing
+   launch is refused, however that session was started. An open launch that holds the registered pane does not
+   excuse the agent there unless the agent's name is that launch's session, which a confirmed launch
+   guarantees: a row on a pane is no proof that the agent in it belongs to the row. A launch is also refused while Herdr's listing
    holds a record that cannot be read, because that record could be the agent that decides the answer.
    Wakes still skip such a record. A refusal leaves no row and no registration.
 3. **A start has a deadline, stored on the row.** The deadline is the reservation time, the profile's
@@ -181,7 +186,7 @@ can also be released, once its agent is gone, so a finished session name can be 
   prerequisite leaves no row; no registration before confirm.
 - [x] Launch store (SQLite, with its contract tests), launch use case, port, Herdr adapter call.
 - [x] CLI and HTTP surface (`mandem launch`, `POST /launches`, `--launch-config`), README, plan update.
-- [ ] Round 2 of #76 (one must-fix and seven smaller findings): the stream is the task and the registry
+- [x] Round 2 of #76 (one must-fix and seven smaller findings): the stream is the task and the registry
   decides (rules 1 and 2), then messages, the cleared pane on release, the clock, unreadable records, the
   lock's edges, the trust program, and the leftovers. Failing tests first, then the code, README and plan.
 - [x] Review of #76, rules 1 to 6 above: failing tests first (including `kill -9` during a start and a
@@ -189,30 +194,280 @@ can also be released, once its agent is gone, so a finished session name can be 
 
 ## Part 4: background service
 
-- Run as a user service that starts at boot and reconnects to Herdr when Herdr returns. Remove the
-  `HERDR_ENV` requirement. `mandem health` reports a missing Herdr connection as a problem; #63 records
-  that it reports `ok: true` today.
-- Each consumer gets its own port and database. Coordinate the installer parts with #63.
-- **Owner in the pane label (required before two services share one Herdr server).** A `mandem:`
-  label does not say which service owns the pane. Two services, one in each of two workspaces, that
-  both launch `engineer` with `fresh: true` close each other's pane, and `kill` would too. The label
-  needs an owner or namespace. The existing consumer's labels must keep working, so a label with no
-  owner keeps meaning "the only service on this server". Part 2 does not solve this; part 4 must, in
-  the same change that lets a second service run.
-- No live service is started or installed by a builder. The coordinating session installs it with the
-  operator.
-- Detail follows after parts 2 and 3. Update this section before writing code.
+Goal: the service runs as a systemd user service that starts at boot, owns no Herdr pane, copes with
+Herdr being absent, and shares a Herdr server with other Mandem services without any of them closing
+another's panes. Part 2 already removed the dependence on the service's own workspace, and part 3
+launches into an existing pane. What still ties the service to a pane is the `HERDR_ENV` check and the
+`HERDR_PANE_ID` and `HERDR_WORKSPACE_ID` gate.
+
+### What the herdr command does outside a pane (read only, 2026-12-23)
+
+I ran these with every `HERDR_*` variable removed, and against a socket path that does not exist.
+Nothing was started, stopped or changed. The one real server was untouched.
+
+- With no `HERDR_*` variable set, `herdr agent list` and `herdr status server --json` find the server
+  at the default socket, `~/.config/herdr/herdr.sock`, and answer as in a pane. `HERDR_SOCKET_PATH`
+  overrides the socket. A consumer on a named Herdr session needs its own socket path.
+- `herdr` is on the operator's `PATH` as `~/.local/bin/herdr`, which a systemd user unit's `PATH` does
+  not include, so the unit must name the command by absolute path. #63 records a machine that has no
+  `herdr` command at all, so the path is configuration, found at install time and checked by doctor.
+- When no server runs, `herdr agent list` prints `{"id":..,"error":{"code":"server_not_running",
+  "message":"no herdr server is running at <socket>; ..."}}` on standard output and exits 1. A plain
+  file at the socket path gives the same answer. The command never starts a server, so Mandem cannot
+  start Herdr by asking it something.
+- `herdr status server --json` always exits 0. Down, it answers `"status":"not_running","running":false`.
+  Up, it answers `running`, `compatible`, `endpoint_compatible`, `version` and `restart_needed`. It is
+  the cheap probe for "is Herdr there, and can I talk to it".
+
+### The rules
+
+1. **No pane, no environment.** The adapter stops requiring `HERDR_ENV`, `HERDR_PANE_ID` and
+   `HERDR_WORKSPACE_ID`. Herdr is on by default in service mode and off only when the operator says
+   `--no-herdr`. The command is `--herdr-command PATH` (default: `HERDR_BIN_PATH`, then `herdr` on the
+   `PATH`) and the socket is `--herdr-socket PATH` (default: Herdr's own default). Run inside a pane,
+   it still works as before. The old pane-splitting launch keeps its clear refusal without a parent pane.
+2. **Herdr may be absent, at start or later. Only the probe changes the state.** The service never exits
+   for want of Herdr. It keeps a connection state, `connected` or `disconnected`, with the time of the last
+   change and the reason. Only a probe sets it, every 5 seconds. The probe asks `herdr status server --json`
+   and then lists the agents and the panes, because every wake needs both listings and a Herdr whose status
+   answers while a listing hangs is not usable. An
+   answer of `server_not_running`, a missing command, a timeout, `compatible: false` or a failing listing is
+   `disconnected`, each with its own reason. A call that fails as unavailable does not set the state: it asks
+   for an immediate probe, which runs at most once at a time. A call that succeeds changes nothing, so a slow
+   or half-working Herdr cannot make the state flap, and `compatible: false` stays `disconnected` until a
+   probe says otherwise. There is no cached failure, so a Herdr that returns is picked up without a restart.
+   Each change is logged with its reason, so the journal shows an outage.
+3. **Wakes missed while disconnected are not lost, and each session is prompted once.** A wake that fails is
+   recorded in SQLite in `session_wakes`, one row per session topic (first and newest message ID, how many
+   messages, whether one was a `stream.need`, first failure, attempts, last error). A prompt only says to read
+   the inbox, so one prompt per session is enough, and the rows are bounded by the number of sessions. When a
+   probe changes the state to `connected`, and when the service starts, each row is tried once, oldest first,
+   with one prompt per session. `wakeRoute` decides who is prompted, as for a live wake: a session that was
+   never registered but owns a pane is woken, and a row whose route says nobody is dropped. A row is dropped,
+   without a prompt, when every message from its first failed one on has been acknowledged. A prompt that
+   succeeds, live or in a retry, also removes the row, but only a row no newer than the message it covered: a
+   retry removes the row it read, never one that a newer message has updated meanwhile. A row whose messages
+   are all acknowledged is not counted in health and is cleared. A wake that failed as unavailable (not a stale
+   pane, not a timed-out prompt) is also tried once more by the next successful probe, so one slow listing
+   while Herdr is healthy does not leave it waiting for the next outage; a retry that fails does not ask again.
+   A prompt that times out may have arrived, so it is recorded as
+   possibly delivered: logged and shown in health, removed from the rows, and never sent again by itself. The
+   message stays in the inbox. Nothing loops: a wake that fails otherwise stays for the next reconnect and
+   shows in health. A pending wake has no timer and no time limit: it waits until the next reconnect or
+   restart, and the README says so. A retry stops between wakes when the service stops, and a failing database
+   write while recording a wake is logged, never fatal.
+4. **Health tells the truth.** `/health` reports `herdr` as `"connected"`, `"disconnected"` or
+   `"disabled"`, with `herdrSince`, `herdrReason`, `pendingWakes` (sessions waiting) and
+   `possiblyDeliveredWakes`. When Herdr is expected and
+   `disconnected`, it answers `ok: false` with HTTP 503, so `mandem health` exits non-zero, prints the answer
+   with its reason, and a supervisor sees it. `disabled` is ok. A reachable service with a Herdr problem is not
+   `ok: true`; this is the case #63 recorded. Missing SQLite stays `ok: false` as today. `isCoordServiceHealthy`
+   is false while Herdr is away, so a caller that wants "is anything listening" must not use it to decide to
+   start a second service.
+5. **One name, one port, one database per consumer.** `mandem serve --consumer NAME` takes a name
+   (`[a-z][a-z0-9-]{0,31}`) and has no default port or database for it: `--port` is required, and the
+   database is `$XDG_STATE_HOME/mandem/consumers/NAME/coordination.sqlite`, `0600`, in a `0700` folder.
+   The port is bound on `127.0.0.1` only (already so in code; a test pins it). A service without a name is
+   the existing consumer's: port 8991 or `COORD_SERVICE_PORT`, `$XDG_STATE_HOME/mandem/coordination.sqlite`,
+   unchanged.
+6. **A label has an owner, and an agent in another owner's pane is not ours.** A named service labels its
+   panes `mandem[NAME]:SESSION`; an unnamed service keeps `mandem:SESSION`. One function parses every Mandem
+   label into `{consumer, session}`, with the unnamed consumer as its own value. The two forms cannot be
+   confused, because `mandem:` never begins `mandem[`. A service owns only the panes whose consumer is its
+   own, so an existing consumer's labels keep working with no change, and at most one service on a Herdr
+   server may be unnamed. A pane owned by another consumer is foreign. A launch refuses a foreign pane. Wakes,
+   name matching, stall checks and kills skip the agents in foreign panes, so a service never prompts, counts
+   or closes another consumer's agent. A foreign agent still counts for one thing: a launch refuses a session
+   name that a foreign agent already has, because Herdr's names are unique on a server. Agent names are unique
+   on a Herdr server, so two consumers must not give two agents one session name; a consumer prefixes its
+   names. A pane with a label that no consumer parses (blank, or a bracketed name that is not valid) is
+   logged and ignored. `mandem launch` does not label its pane, so an agent it started has no owner until a
+   person labels the pane: "never prompt, count or close another consumer's agent" holds only for labelled
+   panes. A foreign pane's refusal says that a person can relabel or close the pane in Herdr, so a label left by
+   a consumer that no longer runs locks nobody out.
+   **Two questions, kept apart.** A service reads the whole server, and its listing answers two different
+   questions, with two sets of names in the code. *"May I act on this agent?"* is answered by `agents`
+   (only agents outside another consumer's pane) for: the wake route, the stall and claim checks of the stream
+   monitor, name matching for those, and kills (which use owned labels). *"Could an agent be running here?"* is
+   answered by `agentInPane` and `agentNamed`, which also see the foreign agents, for: the launch's name check
+   and its pane check, the registered-session check (a registered pane on the stream, and a live agent with the
+   session's name), `recover` on a confirmed launch, `recoveryFor`, and `release`. Any agent in the launch's pane,
+   or in a registered pane on the stream, or with the session's name, refuses; `recover` never says a pane is
+   empty while any agent is in it. The message names the pane's label and gives both ways out: relabel the pane
+   in Herdr, or end the agent. Naming an existing service is therefore: stop it, relabel its panes
+   `mandem[NAME]:SESSION`, then start it with the name.
+7. **Install, update, remove, with one command.** `mandem service install|update|remove|status|rollback
+   --consumer NAME`. Each first prints what it will do: the files it writes, the unit text, the commands
+   it runs, and the backup it takes. It changes nothing until it is run again with `--apply`.
+   - `install --from DIR --port N`: copies `mandem-server` and `mandem` from a built `dist` folder to
+     `$XDG_DATA_HOME/mandem/versions/<version>-<commit>/` with a `SHA256SUMS` and a `COMMIT` file, links
+     `current` to it, writes `~/.config/systemd/user/mandem-NAME.service`, runs `systemctl --user
+     daemon-reload` and `enable --now`. Running it again with the same input changes nothing.
+   - The unit: `ExecStart` is an absolute path through `current`; `Restart=on-failure`, `RestartSec=2`;
+     `Environment` carries the Herdr command and socket; `WantedBy=default.target`; `UMask=0077`; logs go
+     to the journal, which the operator reads with `journalctl --user -u mandem-NAME`. Install prints that
+     command and warns if the journal is not persistent.
+   - Boot without a login needs `loginctl enable-linger`. The installer checks `Linger=` and prints the
+     command if it is `no`; it does not change it.
+   - `update --from DIR`: takes an SQLite backup first, with `VACUUM INTO`, which is safe while the service
+     runs, to `.../consumers/NAME/backups/coordination-<UTC time>-<old version>.sqlite`; installs the new
+     version beside the old; moves `current`; restarts; and waits for `/health`. If health does not come
+     back `ok` in 30 seconds it moves `current` back and says so.
+   - `rollback`: moves `current` to the previous version and restarts. It restores no data by itself,
+     since a newer schema may already have run. It prints the exact commands to restore the backup it
+     names: stop the unit, copy the file, start the unit.
+   - `remove`: stops and disables the unit, deletes the unit file and the `current` link. It keeps the
+     database, backups and versions and says where they are. `--delete-data` removes them and names each
+     path first.
+   - Not Linux: every `service` command stops with a clear message. See macOS below.
+8. **Launches, profiles and the database lock across a restart.** Part 3 gave a launching service three
+   things that the unit and the installer must keep true: a lock, profiles, and start deadlines.
+   - *The lock.* A service takes `DATABASE.owner` when it has a launch configuration, so every service that
+     starts agents must have one. The unit of a launching service always passes `--launch-config`.
+     `install` takes `--launch-config FILE`, validates it with the service's own loader, copies it to
+     `$XDG_CONFIG_HOME/mandem/consumers/NAME/launch.json`, and prints each profile's name and kind. An
+     unreadable or invalid file stops the install. `--no-launch` installs a service that never starts agents:
+     `POST /launches` answers 503 and it takes no lock. `install` also reads the other `mandem-*.service`
+     units and refuses a database that another unit already names. Systemd restarts are safe because the
+     lock dies with the old process. A new process that cannot get the lock retries for about a second and then
+     exits, so the unit sets `RestartSec` longer than that and `Restart=on-failure`, and a refused claim
+     never spins. The lock is on the database's real path, so `install` compares real paths when it checks
+     other units. `DATABASE.owner` is never copied by a backup, never restored, and never deleted while the
+     unit runs; `remove --delete-data` names it with the database and deletes it only after stopping the unit.
+     The older pane launch (`POST /panes/launch`) is not a launch row and is not covered by the lock. The
+     README says so, and a consumer that needs the guarantee uses `mandem launch`.
+   - *Profiles.* The file is read when the service starts, so a bad profile fails the start and the
+     journal says why, not the first launch. A change takes effect at the next restart. `update` validates
+     the file again before it restarts anything and backs the file up with the database.
+   - *Deadlines.* A restart settles `starting` rows to `uncertain` and keeps each row's
+     stored deadline, so a restart never shortens the wait before a release. `update`, `rollback`, `remove`
+     and a plain restart refuse while any launch is `starting`: the caller waiting on it would
+     lose its answer, and the row would turn `uncertain`. They print the rows and deadlines, and `--force`
+     overrides. They also print `uncertain` launches and when each can be released.
+   - *Herdr away.* `recover` and `release` read Herdr. When it is unreachable they fail and say so; an
+     unreachable Herdr is never read as an empty pane. After Herdr itself restarts, the panes of
+     `confirmed` launches are gone. `mandem service status` lists confirmed launches whose pane is empty,
+     so the operator can release them. Nothing releases a launch by itself.
+   - *Backups and launches.* A database restored from a backup does not know the launches made after the
+     backup and the registrations made after it, and the live-agent and registry checks only catch an occupied
+     pane or a registered session on the stream, not a second pane for a stream that the restored database
+     has never heard of. So `rollback` and the restore commands first print the launches in the current database that
+     the backup lacks, and say to check Herdr for those agents before starting the unit.
+   - *Labels and launches.* A launch refuses a pane that carries another session's label and judges names
+     by the same label owner that rule 6 gives the service. With `mandem[NAME]:` labels the launch checks
+     read that scheme, the same parser, and a legacy `mandem:` label is still seen. A test launches into a
+     pane labelled for another session under both schemes.
+   - *Health.* A launching service adds `launches: {starting, uncertain, earliestRelease}` to `/health`.
+     `ok` does not change: an uncertain launch needs a person, but it is not a fault. `mandem service
+     status` prints it.
+9. **Overlap with #63, kept small.** Part 4 builds the generated unit, install from a built folder,
+   update with backup, rollback, remove, and the health states. #63 keeps release binaries and hash
+   verification of downloads, `mandem doctor` beyond the checks above, `hc` and other Herdr command
+   sets, the consumer's version pin, and the clean-machine acceptance test. Part 4 leaves a note on #63
+   with this split before the pull request is opened. Doctor's Herdr and linger checks are written as
+   functions that `mandem service status` calls, so #63 can reuse them.
+
+### macOS stays out of this part
+
+macOS has launchd, not systemd. This part does not write a launchd property list, run `launchctl`,
+choose a log location there, or handle login sessions. Everything that is not the service manager
+(Herdr connection state, health, labels, pending wakes, backup, the version layout) is written
+without systemd in it, and the service manager sits behind one small interface with one
+implementation, so a launchd one is later work and not a rewrite. Until then, `mandem service` on
+macOS prints that it is not supported, and `mandem serve` still runs by hand there.
+
+### Tests (all against fakes and temporary directories; none starts a live service or touches Herdr)
+
+- The fake Herdr gains a down mode that answers like the real one (`server_not_running` on standard
+  output, exit 1; `status` exits 0 with `running:false`), a back-up switch, and `compatible:false`.
+- Written first: health is `ok:false`, 503, with a reason while down, and `ok:true` after it returns, with
+  no restart; the service starts and serves with Herdr down; a wake missed while down is retried once on
+  reconnect and not again if it fails; a restart retries pending wakes; `--no-herdr` is `disabled` and ok;
+  no `HERDR_*` variable is needed; a missing command and an incompatible version have their own reasons.
+- Labels: two services with different names on one fake server launch `engineer` with `fresh: true` and
+  neither closes the other's pane; an unnamed service ignores `mandem[x]:` labels and a named one ignores
+  `mandem:` labels; the existing label tests pass unchanged for the unnamed service.
+- Launching across a restart, with the real service as a process and the fake `herdr` program from part 3:
+  a restart keeps the stored deadline, so `release` is still refused; `update` refuses while a launch is
+  `starting` and `--force` overrides; the new process gets the lock after the old one is killed, and a
+  second unit on the same database is refused by `install` and, if it is started by hand, by the lock;
+  `recover` and `release` fail while the fake `herdr` is down, and do not treat that as an empty pane;
+  `install` stops on an invalid launch file, prints profile names, and `--no-launch` takes no lock and
+  answers 503 on `POST /launches`; a restore prints the launches the backup lacks.
+- Unit and installer: the unit text has an absolute `ExecStart`, `127.0.0.1` only, the consumer's port and
+  database; a plan run writes nothing; `--apply` writes the files and calls a fake `systemctl` in the
+  right order; a second `install` changes nothing; `update` backs up before it moves `current` and moves
+  it back when health fails; `rollback` and `remove` print what they keep and the commands to go back.
+- Bun tests run the real server on a spare port with a fake `herdr` script on `PATH` whose behavior the
+  test flips between down and up.
+
+### For the coordinating session and the operator: the live installation
+
+The builder installs nothing. After part 4 merges, these steps are for the coordinating session with
+the operator. Do not stop or restart the real Herdr server to test reconnecting: that ends every agent.
+
+1. Build the merged `main` (`bun run build`) and note the commit. Expect `dist/mandem` and
+   `dist/mandem-server`.
+2. Pick the second consumer's name and a free port that is not 8991. `ss -ltn` shows nothing on that
+   port.
+3. Run `mandem service install --consumer NAME --port N --from dist` with no `--apply`, and have the
+   operator read the plan. Expect a list of files and the unit text, and nothing written.
+4. Check `loginctl show-user "$USER" -p Linger`. Expect `Linger=yes`; if `no`, the operator runs
+   `loginctl enable-linger`.
+5. Run it again with `--apply`. Expect `systemctl --user is-active mandem-NAME` to say `active`.
+6. Run `MANDEM_COORD_URL=http://127.0.0.1:N mandem health`. Expect `ok: true` and `herdr: "connected"`.
+7. Prove the disconnected state without touching the real Herdr: start a second throwaway service with
+   `--herdr-socket` set to a path that does not exist. Expect `ok: false`, 503 and `server_not_running`;
+   stop it afterwards with its own unit name.
+8. Confirm the existing consumer is unchanged: its health on 8991 and its labels before and after.
+9. Register one real session of the second consumer with its pane, post a message to it, and expect the
+   agent to be prompted and the message to stay until acknowledged.
+10. Have the operator log out and in, or reboot at a convenient time. Expect the unit `active` and health
+    `ok: true` without anyone starting anything.
+11. Rehearse an update: build again, run `service update --apply` (step 13 first). Expect a backup file, a new version
+    folder, `current` moved, and `ok: true`. Run `service rollback` once and expect the old version back.
+12. Rehearse a launch on a pane the coordinating session creates for the purpose, in a scratch worktree,
+    never on a pane that holds a working agent: `mandem launch` with a harmless profile. Expect `confirmed`,
+    the agent named like the session, and `mandem launches` showing the row. Then close the pane and run
+    `mandem launch release`; expect it to be refused until the deadline has passed, then to succeed.
+13. Before every update, run `mandem launches`. Expect no `starting` row; if there is one, wait,
+    or have the operator decide on `--force`.
+14. Hand the consumer its URL and name: `MANDEM_COORD_URL`, and `mandem[NAME]:` for labels.
+
+- [x] 4a: #77, then the fake Herdr down and up, then the failing tests for rules 1 to 4.
+- [x] 4a: rules 1 to 4: no environment, connection state and probe, pending wakes, honest health.
+- [x] 4a: failing tests for rules 5 and 6, then the consumer name, port, database and label owner.
+- [ ] 4b: failing tests for rule 7, then the unit generator, installer, update, rollback and remove.
+- [ ] 4b: failing tests for rule 8, then the launch-file install, the restart guards and the health fields.
+- [x] 4a: README and plan update for the service. [ ] 4b: the note on #63 with the split.
 
 ## Surprises and decisions log
 
 - 2026-12-23: the existing wake reads a registered pane ID without checking that it is live, and the
   existing activity read drops every agent outside the service's workspace. Part 2 repairs both.
 
+- 2026-12-24: the review of #78 (four must-fix) changed four rules. A label has an owner, and a service skips
+  agents in panes that another consumer owns (rule 6). An open launch row on a pane vouches only for an agent
+  with the launch's session name (rule 8, #77). Only the probe changes the connection state, and the probe also
+  lists agents; a prompt that timed out is never sent again by itself (rule 2). Kept wakes are one row per
+  session, and `wakeRoute` decides who is woken (rule 3). Also fixed: stream claims while Herdr is unreadable,
+  shutdown between wakes, a failing database write while keeping a wake, `mandem health` showing the reason, an
+  empty `--port`, and the label in the shared-label message. The Herdr pane-ID statement is now "observed, not promised".
+
+- 2026-12-24: round 2 of the #78 review found that skipping foreign agents (right for wakes, stalls and kills) also
+  made launch, recover and release read a live agent in a foreign-labelled pane as "no agent". One list had served
+  two questions, so the plan now names them and the code has `agentInPane` and `agentNamed` for "could an agent be
+  running here?" (rule 6). Also: the probe lists panes too and a wake that failed as unavailable is retried once by
+  the next good probe; a live wake clears its row; a retry removes only the row it read (rule 3).
+
 ## Current result
 
-Parts 1 and 2 are merged (#65, #73). Part 3 is built on branch `feat/safe-launch-64` and goes to review
-as one pull request. It also fixes the three leftovers of #75: problems are logged when the set of
-problems changes, a registered pane is judged by its pane, and the README states which wakes fail.
+Parts 1 and 2 are merged (#65, #73). Part 3 is merged as #76 (60ae2c1). Part 4 has its rules written above,
+including how it keeps the part 3 lock, profiles, stream rule and start deadlines true across a restart. It is
+on branch `feat/background-service-64`, built in two pull requests: 4a, the service without a pane (rules 1
+to 6 and the parts of rule 8 that live in the service), then 4b, install, update, rollback and remove.
+The last launch edges of #77 are fixed first, in 4a. Pull request 4a is built and in review; 4b waits for it.
 
-Next step: run the full local quality reporter on the exact head, open the part 3 pull request, and
-update #64. Then part 4 (background service), starting with its own rules in this plan.
+Next step: when 4a is merged, look for a smaller 4b before building it, and propose leaving to #63 any piece
+that the first installation on one machine does not need (rollback, remove with `--delete-data`, the backup
+comparison). Change this plan first if the design changes.

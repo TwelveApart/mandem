@@ -3,6 +3,16 @@ import { checkRepairs, readRepairs, checkSlots, readSlots } from "./coord-client
 import { parseReviewCommand, parseReviewRef } from "../domain/review-values";
 import { launchAgent, recoverLaunch, releaseLaunch, readLaunches, reviewCommand, readReviews, streamCommand, ackMessage, listSessions, postMessage, readMessages, registerSession, resolveDefaultCoordServiceUrl } from "./coord-client";
 
+/** The health answer. A 503 still carries the reason, so it is printed with the failure, and the command still exits non-zero. */
+export async function healthAnswer(baseUrl: string, fetchImpl: typeof fetch = fetch): Promise<unknown> {
+  const response = await fetchImpl(`${baseUrl}/health`, { signal: AbortSignal.timeout(3000) });
+  if (!response.ok) {
+    const body = (await response.text().catch(() => "")).trim();
+    throw new Error(`Health failed: HTTP ${response.status}${body ? ` ${body}` : ""}`);
+  }
+  return response.json();
+}
+
 export const coordinationHelp = `mandem serve [--db PATH] [--port NUMBER] [--review-config PATH] [--launch-config PATH]
 mandem health
 mandem review event --data JSON
@@ -77,9 +87,7 @@ export async function runCoordinationCommand(args: string[]): Promise<unknown> {
     return readReviews(parseReviewRef({ repository: required(flags, "repository"), number: Number(flags.number) }));
   }
   if (group === "health" && args.length === 1) {
-    const response = await fetch(`${resolveDefaultCoordServiceUrl()}/health`, { signal: AbortSignal.timeout(3000) });
-    if (!response.ok) throw new Error(`Health failed: HTTP ${response.status}`);
-    return response.json();
+    return healthAnswer(resolveDefaultCoordServiceUrl());
   }
   if (group === "msg" && action === "send") {
     const flags = parseFlags(rest, ["topic", "sender", "type", "subject", "data"]);

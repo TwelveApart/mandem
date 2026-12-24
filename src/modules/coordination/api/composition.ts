@@ -20,8 +20,10 @@ import type { ReviewPolicy } from "../domain/reviews";
 import { loadReviewConfiguration } from "../infrastructure/review-command-effects";
 import { createStreamMonitor } from "../application/stream-monitor";
 import { createHerdrPaneIo } from "../infrastructure/herdr-pane";
-import { wakeRoute } from "../domain/live-agents";
 import { createLauncher } from "../application/launcher";
+import { createWakeDispatcher, type WakeDispatcher } from "../application/wake-dispatcher";
+import { createHerdrCommand, createHerdrConnection, probeHerdr } from "../infrastructure/herdr-connection";
+import { consumerName } from "../domain/pane-labels";
 import type { Registration } from "../domain/launches";
 import { claimDatabase } from "../infrastructure/database-owner";
 import { createProblemLog } from "../infrastructure/problem-log";
@@ -30,9 +32,25 @@ import { loadLaunchPolicy } from "../infrastructure/launch-config";
 import { prepareRegistration } from "../infrastructure/session-routes";
 export { openCoordinationStores };
 export * from "../infrastructure/coord-client";
+export { serveOptions } from "../infrastructure/serve-options";
 
 export function defaultDatabasePath(): string {
   return process.env.MANDEM_COORD_DB ?? join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "mandem", "coordination.sqlite");
+}
+
+export interface HerdrServiceOptions {
+  /** The pane a new pane is split from, for the older pane launch only. */
+  parentPaneId?: string;
+  /** The consumer's name: its panes are labelled `mandem[NAME]:SESSION`, and it owns only those. */
+  consumer?: string;
+  /** The `herdr` command, by absolute path in a service. */
+  command?: string;
+  /** Herdr's socket, when it is not the default. */
+  socketPath?: string;
+  /** How often to ask Herdr whether it is there. */
+  probeIntervalMs?: number;
+  run?: (args: string[]) => unknown;
+  runAsync?: (args: string[], timeoutMs?: number) => Promise<unknown>;
 }
 
 export interface CoordinationServerOptions {
@@ -48,7 +66,8 @@ export interface CoordinationServerOptions {
   /** A consumer's launch configuration file. Without it, or an injected policy, nothing can be launched. */
   launchConfigPath?: string;
   launchPolicy?: LaunchPolicy;
-  herdr?: false | { parentPaneId?: string; run?: (args: string[]) => unknown; runAsync?: (args: string[], timeoutMs?: number) => Promise<unknown> };
+  /** Herdr, off when `false` or absent. A service passes it, with no pane environment needed. */
+  herdr?: false | HerdrServiceOptions;
 }
 
 /**
@@ -58,7 +77,7 @@ export interface CoordinationServerOptions {
 export function startCoordinationServer(options: CoordinationServerOptions = {}) {
   const databasePath = options.databasePath ?? defaultDatabasePath();
   const launching = Boolean(options.launchConfigPath || options.launchPolicy);
-  if (launching && (options.herdr === false || (options.herdr === undefined && process.env.HERDR_ENV !== "1"))) throw new Error("Launching needs Herdr; start the service with Herdr enabled");
+  if (launching && !options.herdr) throw new Error("Launching needs Herdr; start the service with Herdr enabled");
   mkdirSync(dirname(databasePath), { recursive: true, mode: 0o700 });
   const claim = launching ? claimDatabase(databasePath) : undefined;
   try {
@@ -80,12 +99,37 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
   const stores = openCoordinationStores(databasePath);
   chmodSync(databasePath, 0o600);
   const subscriptions = createSubscriptions();
-  const herdrOptions = options.herdr === false ? undefined : options.herdr ?? (
-    process.env.HERDR_ENV === "1" ? { ...(process.env.HERDR_PANE_ID ? { parentPaneId: process.env.HERDR_PANE_ID } : {}) } : undefined);
+  const herdrOptions = options.herdr || undefined;
+  if (herdrOptions?.consumer !== undefined) consumerName(herdrOptions.consumer);
+  const now = () => options.now?.() ?? new Date();
+  /** Filled in once Herdr is wired, because the connection that retries wakes is made first. */
+  const wake: { dispatcher?: WakeDispatcher } = {};
+  const wakes = new Set<Promise<void>>();
+  let stopping = false;
+  /** Delivers every kept wake once. Called whenever a probe finds Herdr connected, and at the start of the service. */
+  const retryWakes = () => {
+    if (!wake.dispatcher || stopping) return;
+    const retry = wake.dispatcher.retryPending();
+    wakes.add(retry);
+    void retry.finally(() => wakes.delete(retry));
+  };
+  const command = herdrOptions ? createHerdrCommand({ ...(herdrOptions.command ? { command: herdrOptions.command } : {}), ...(herdrOptions.socketPath ? { socketPath: herdrOptions.socketPath } : {}) }) : undefined;
+  const rawRun = herdrOptions?.run ?? command?.run;
+  const rawRunAsync = herdrOptions?.runAsync ?? (herdrOptions?.run ? async (args: string[]) => herdrOptions.run?.(args) : command?.runAsync);
+  const connection = herdrOptions && rawRunAsync ? createHerdrConnection({
+    probe: () => probeHerdr(rawRunAsync), now, ...(herdrOptions.probeIntervalMs ? { intervalMs: herdrOptions.probeIntervalMs } : {}), onConnected: retryWakes,
+    onProbed: () => { if (wake.dispatcher?.needsRetry()) retryWakes(); },
+    onChange: (link) => console.error(`mandem: Herdr is ${link.state}${link.reason ? `: ${link.reason}` : ""}`),
+  }) : undefined;
+  /** A call that fails as unavailable asks the connection for a probe at once. Only the probe changes the state. */
+  const tracked = rawRun && rawRunAsync && connection ? {
+    run(args: string[]): unknown { try { return rawRun(args); } catch (error) { connection.note(error); throw error; } },
+    async runAsync(args: string[], timeoutMs?: number): Promise<unknown> { try { return await rawRunAsync(args, timeoutMs); } catch (error) { connection.note(error); throw error; } },
+  } : undefined;
   let lastHerdrProblem: { message: string; at: string } | undefined;
   // Every listing repeats the same problems, so each is logged when it appears or returns, not on every listing.
   const problemLog = createProblemLog(line => console.error(`mandem: ${line}`));
-  const paneIo = herdrOptions ? createHerdrPaneIo({ ...herdrOptions, onProblems: report => {
+  const paneIo = herdrOptions && tracked ? createHerdrPaneIo({ ...herdrOptions, run: tracked.run, runAsync: tracked.runAsync, onProblems: report => {
     problemLog.report(report);
     const current = [...report.panes, ...(report.agents ?? [])];
     if (current.length > 0) lastHerdrProblem = { message: current.join("; "), at: (options.now?.() ?? new Date()).toISOString() };
@@ -122,29 +166,37 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
   void launcher?.settleAfterRestart();
   let wakeFailures = 0;
   let lastWakeError: string | undefined;
-  const wakes = new Set<Promise<void>>();
+  wake.dispatcher = paneIo ? createWakeDispatcher({
+    store: stores.wakeStore, herdr: paneIo, now,
+    sessions: { async get(session) {
+      const registered = await stores.sessionStore.get(session);
+      if (!registered) return undefined;
+      return { paneId: typeof registered.data?.herdrPaneId === "string" ? registered.data.herdrPaneId : undefined };
+    } },
+    messages: { async unacknowledgedSince(topic, id, session) {
+      return (await stores.messageStore.read(topic, String(Number(id) - 1))).filter((candidate) => !candidate.ackedBy.includes(session)).length;
+    } },
+    onFailure(text) {
+      wakeFailures++;
+      lastWakeError = text;
+      console.error(`mandem: Herdr wake failed; message remains in inbox. ${text}`);
+    },
+    onProblem: (text) => console.error(`mandem: ${text}`),
+    onPossiblyDelivered: (text) => console.error(`mandem: ${text}`),
+    stopped: () => stopping,
+  }) : undefined;
   subscriptions.subscribe(undefined, message => {
-    if (!paneIo || !message.topic.startsWith("session:")) return;
-    const session = message.topic.slice("session:".length);
-    const wake = (async () => {
+    const dispatcher = wake.dispatcher;
+    if (!dispatcher || !message.topic.startsWith("session:")) return;
+    const delivery = (async () => {
       // Let Bun return the persisted message ID before attempting advisory delivery.
       await new Promise<void>(resolve => setTimeout(resolve, 0));
-      try {
-        const registered = await stores.sessionStore.get(session);
-        const registeredPane = typeof registered?.data?.herdrPaneId === "string" ? registered.data.herdrPaneId : undefined;
-        const server = await paneIo.readServer();
-        const route = wakeRoute({ session, registered: registered !== undefined, urgent: message.type === "stream.need", ...(registeredPane ? { paneId: registeredPane } : {}), ...server });
-        if (route.kind === "wake") await paneIo.wake(route.paneId, message.topic, message.id);
-        else if (route.kind === "fail") throw new Error(route.reason);
-      } catch (error) {
-        wakeFailures++;
-        lastWakeError = `Message ${message.id} for ${session}: ${error instanceof Error ? error.message : String(error)}`;
-        console.error(`mandem: Herdr wake failed; message remains in inbox. ${lastWakeError}`);
-      }
+      await dispatcher.attempt(message);
     })();
-    wakes.add(wake);
-    void wake.finally(() => wakes.delete(wake));
+    wakes.add(delivery);
+    void delivery.finally(() => wakes.delete(delivery));
   });
+  connection?.start();
   const repairDispatcher = repairOptions ? createRepairDispatcher({ ...repairOptions, store: stores.repairStore, now: options.now }) : undefined;
   const slotDispatcher = slotOptions ? createSlotDispatcher({ ...slotOptions, store: stores.slotStore, now: options.now }) : undefined;
   let slotFailures = 0; let lastSlotError: string | undefined;
@@ -167,7 +219,17 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
         if (new URL(request.url).pathname === "/health" && request.method === "GET") {
           try {
             await stores.sessionStore.list();
-            return Response.json({ ok: true, herdr: Boolean(paneIo), wakeFailures, ...(lastHerdrProblem ? { lastHerdrProblem: lastHerdrProblem.message, lastHerdrProblemAt: lastHerdrProblem.at } : {}), ...(slotDispatcher ? { slotFailures, ...(lastSlotError ? { lastSlotError } : {}) } : {}), ...(lastWakeError ? { lastWakeError } : {}) });
+            // The first probe may still be running at startup; a health answer never waits long for it.
+            if (connection) await Promise.race([connection.settled, Bun.sleep(500)]);
+            const link = connection?.current();
+            const wakesWaiting = await wake.dispatcher?.pending();
+            const launchRows = launcher ? await launcher.list() : undefined;
+            const uncertain = launchRows?.filter((row) => row.state === "uncertain") ?? [];
+            const ok = link === undefined || link.state === "connected";
+            return Response.json({ ok, herdr: link ? link.state : "disabled", ...(link ? { herdrSince: link.since, ...(link.reason ? { herdrReason: link.reason } : {}) } : {}),
+              pendingWakes: wakesWaiting?.count ?? 0, possiblyDeliveredWakes: wakesWaiting?.possiblyDelivered ?? 0, ...(wakesWaiting?.oldest ? { oldestPendingWake: wakesWaiting.oldest } : {}),
+              ...(launchRows ? { launches: { starting: launchRows.filter((row) => row.state === "starting").length, uncertain: uncertain.length,
+                ...(uncertain.length > 0 ? { earliestRelease: uncertain.map((row) => row.deadlineAt).sort()[0] } : {}) } } : {}), wakeFailures, ...(lastHerdrProblem ? { lastHerdrProblem: lastHerdrProblem.message, lastHerdrProblemAt: lastHerdrProblem.at } : {}), ...(slotDispatcher ? { slotFailures, ...(lastSlotError ? { lastSlotError } : {}) } : {}), ...(lastWakeError ? { lastWakeError } : {}) }, { status: ok ? 200 : 503 });
           } catch { return Response.json({ ok: false, error: "SQLite unavailable" }, { status: 503 }); }
         }
         return handler(request);
@@ -177,6 +239,8 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
   return {
     url: server.url.toString().replace(/\/$/, ""),
     async stop() {
+      stopping = true;
+      connection?.stop();
       await server.stop(true);
       await Promise.all(wakes);
       await reviewDispatcher?.drain();

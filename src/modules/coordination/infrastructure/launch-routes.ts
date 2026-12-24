@@ -1,6 +1,7 @@
 /** @fileoverview Launch routes: reserve-start-confirm, recover and release, and the list of launches. */
 import type { Launcher } from "../application/launcher";
 import type { LaunchStore } from "../application/ports/launch-store";
+import { HerdrUnavailable } from "./herdr-connection";
 import { LaunchRefused, LaunchUncertain, type LaunchRequest } from "../domain/launches";
 
 function record(value: unknown): Record<string, unknown> {
@@ -35,6 +36,7 @@ export async function handleLaunchRoutes(request: Request, url: URL, store?: Lau
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (error instanceof LaunchUncertain) return Response.json({ error: message, state: error.row.state, row: error.row }, { status: 409 });
+    if (error instanceof HerdrUnavailable) return Response.json({ error: `Herdr is not reachable: ${message}` }, { status: 503 });
     if (error instanceof LaunchRefused) return Response.json({ error: message }, { status: 409 });
     return Response.json({ error: message }, { status: 400 });
   }

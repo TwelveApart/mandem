@@ -98,7 +98,7 @@ test("a builder registered by hand on the stream, with a live agent, holds the s
   expect(registered.status).toBeLessThan(300);
   const refused = await f.post("/launches", f.body());
   expect(refused.status).toBe(409);
-  expect(await refused.text()).toMatch(/session old is registered on stream issue:1.*end that agent in pane w9:p1/su);
+  expect(await refused.text()).toMatch(/session old is registered on stream issue:1 to pane w9:p1.*end it in pane w9:p1/su);
   const carried = await f.post("/launches", { ...f.body(), stream: "issue:2", data: { stream: "issue:3" } });
   expect(carried.status).toBe(409);
   expect(await carried.text()).toContain("must not carry a stream");

@@ -2,6 +2,7 @@
 import { Database } from "bun:sqlite";
 import { createSqliteRepairStore } from "./sqlite-repair-store";
 import { createSqliteSlotStore } from "./sqlite-slot-store";
+import { createSqliteWakeStore } from "./sqlite-wake-store";
 import { createSqliteLaunchStore } from "./sqlite-launch-store";
 import { createSqliteReviewStore } from "./sqlite-review-store";
 import { createSqliteStreamStore } from "./sqlite-stream-store";
@@ -97,5 +98,5 @@ export function openCoordinationStores(path: string) {
       return { held: !current.expired, view: current };
     },
   };
-  return { messageStore, sessionStore, mergeLockStore, repairStore: createSqliteRepairStore(db), slotStore: createSqliteSlotStore(db), launchStore: createSqliteLaunchStore(db), reviewStore: createSqliteReviewStore(db), streamStore: createSqliteStreamStore(db), close: () => db.close() };
+  return { messageStore, sessionStore, mergeLockStore, repairStore: createSqliteRepairStore(db), slotStore: createSqliteSlotStore(db), launchStore: createSqliteLaunchStore(db), wakeStore: createSqliteWakeStore(db), reviewStore: createSqliteReviewStore(db), streamStore: createSqliteStreamStore(db), close: () => db.close() };
 }
