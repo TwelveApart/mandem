@@ -129,7 +129,7 @@ describe("configure repository ruleset", () => {
     const live = changedRule("required_status_checks", (parameters) => ({ ...parameters, required_status_checks: [{ context: "repository-quality" }] }));
     await expect(configureRepositoryRuleset("check", checkWith(live).gh, async () => {})).rejects.toMatchObject({ exitCode: 1 });
     const message = await failureOf(live);
-    expect(message).toContain("rules[1].parameters.required_status_checks[1]");
+    expect(message).toContain("rules.required_status_checks.parameters.required_status_checks[1]");
     expect(message).toContain("independent-review");
     expect(message).toMatch(/GitHub has nothing/u);
   });
@@ -137,15 +137,28 @@ describe("configure repository ruleset", () => {
   it("names each path that differs, with what GitHub has and what is wanted, so a loosened rule is not hidden by the expected gap", async () => {
     const both = changedRule("required_status_checks", (parameters) => ({ ...parameters, required_status_checks: [{ context: "repository-quality" }], strict_required_status_checks_policy: false }));
     const message = await failureOf(both);
-    expect(message).toContain("rules[1].parameters.strict_required_status_checks_policy: GitHub has false, wanted true");
-    expect(message).toContain("rules[1].parameters.required_status_checks[1]");
+    expect(message).toContain("rules.required_status_checks.parameters.strict_required_status_checks_policy: GitHub has false, wanted true");
+    expect(message).toContain("rules.required_status_checks.parameters.required_status_checks[1]");
     const enforcement = await failureOf({ ...githubReadback(7), enforcement: "disabled" });
     expect(enforcement).toContain('enforcement: GitHub has "disabled", wanted "active"');
     const removed = await failureOf({ ...githubReadback(7), rules: (githubReadback(7).rules as unknown[]).slice(0, 2) });
-    expect(removed).toContain("rules[2]");
-    expect(removed).toContain("rules[3]");
+    expect(removed).toContain("rule `deletion` is missing");
+    expect(removed).toContain("rule `non_fast_forward` is missing");
     const bypass = await failureOf({ ...githubReadback(7), bypass_actors: [{ actor_id: 1, actor_type: "Team", bypass_mode: "always" }] });
     expect(bypass).toContain("bypass_actors[0]");
+  });
+
+  it("names a rule that is missing or extra by its type, and compares the others with their own rule, whatever the order", async () => {
+    const rules = githubReadback(7).rules as { type: string }[];
+    const withoutPullRequest = await failureOf({ ...githubReadback(7), rules: rules.filter((rule) => rule.type !== "pull_request") });
+    expect(withoutPullRequest).toContain("rule `pull_request` is missing");
+    expect(withoutPullRequest.split("\n").filter((line) => line.startsWith("  "))).toHaveLength(1);
+    const extra = await failureOf({ ...githubReadback(7), rules: [...rules, { type: "creation" }] });
+    expect(extra).toContain("rule `creation` is not wanted");
+    expect(extra.split("\n").filter((line) => line.startsWith("  "))).toHaveLength(1);
+    const twice = await failureOf({ ...githubReadback(7), rules: [...rules, { type: "deletion" }] });
+    expect(twice).toContain("rule `deletion` appears 2 times");
+    await expect(configureRepositoryRuleset("check", checkWith({ ...githubReadback(7), rules: [...rules].reverse() }).gh, async () => {})).resolves.toEqual({ id: 7, changed: false });
   });
 
   it("says the ruleset is missing when GitHub has none, and names the paths after an apply whose read-back differs", async () => {

@@ -106,17 +106,34 @@ function compare(path: string, found: unknown, wanted: unknown): readonly string
   return [`  ${path}: GitHub has ${shown(found)}, wanted ${shown(wanted)}`];
 }
 
+/** Compares the rules by their type, so a missing or extra rule is named and the others are not compared with the wrong one. */
+function compareRules(found: unknown, wanted: readonly unknown[]): readonly string[] {
+  if (!Array.isArray(found)) return [`  rules: GitHub has ${shown(found)}, wanted a list of rules`];
+  const typeOf = (rule: unknown): string => (typeof rule === "object" && rule !== null && typeof (rule as { type?: unknown }).type === "string" ? (rule as { type: string }).type : "(no type)");
+  const wantedTypes = wanted.map(typeOf);
+  const lines: string[] = [];
+  for (const type of new Set([...found.map(typeOf), ...wantedTypes])) {
+    const have = found.filter((rule) => typeOf(rule) === type);
+    const want = wanted.filter((rule) => typeOf(rule) === type);
+    if (have.length === 0) lines.push(`  rule \`${type}\` is missing`);
+    else if (want.length === 0) lines.push(`  rule \`${type}\` is not wanted, but GitHub has it`);
+    else if (have.length > 1) lines.push(`  rule \`${type}\` appears ${have.length} times, wanted once`);
+    else lines.push(...compare(`rules.${type}`, have[0], want[0]));
+  }
+  return lines;
+}
+
 /** The paths at which the ruleset on GitHub differs from `repositoryRuleset`, empty when it conforms. */
 function differences(value: RemoteRuleset): readonly string[] {
-  const definition = {
+  const { rules: wantedRules, ...wantedRest } = repositoryRuleset;
+  const found = {
     name: value.name,
     target: value.target,
     enforcement: value.enforcement,
     bypass_actors: value.bypass_actors,
     conditions: value.conditions,
-    rules: normalizeRules(value.rules),
   };
-  return compare("", definition, repositoryRuleset);
+  return [...compare("", found, wantedRest), ...compareRules(normalizeRules(value.rules), wantedRules)];
 }
 
 function differenceMessage(lead: string, paths: readonly string[]): string {

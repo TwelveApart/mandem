@@ -228,7 +228,11 @@ operator writes the report in the typed form above, with `Reviewed:` set to the 
 verdict, so the operator cannot record a clean verdict over a finding that blocks. Then the merge command asks for
 `--finding-issue` for each finding that does not block, as for every review. Changing the ruleset by hand in GitHub's
 settings is the last resort, and only the operator does it; `bun run repository-ruleset:check` shows when it is
-restored. Nobody else posts the status directly.
+restored. Nobody else posts the status directly. A change that the operator wrote, or wrote with an agent, cannot be
+reviewed by the operator, because `review:record` refuses a reviewer who is an author, and that refusal stays. For
+such a change, wait for a reviewer. In an emergency, the operator changes the ruleset in GitHub's settings, merges
+on GitHub, restores the ruleset, runs `bun run repository-ruleset:check` until it passes, and records why in the
+native issue.
 
 The comment records who reviewed, and the status does not. The merge command reads the report from the
 comment, but it does not check who reviewed.
