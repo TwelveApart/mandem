@@ -3,6 +3,7 @@ import {
   blockedBy, endAgentThenRelease, LaunchRefused, LaunchUncertain, recoveryFor, refusalBeforeReserve, releaseProblem, sessionNameProblem,
   type LaunchRequest, type LaunchRow,
 } from "../domain/launches";
+import { agentInPane, foreignNote } from "../domain/live-agents";
 import type { LaunchHerdr, LaunchPolicy, LaunchRegistry } from "./ports/launch-effects";
 import type { LaunchStore } from "./ports/launch-store";
 
@@ -102,8 +103,8 @@ export function createLauncher(options: { store: LaunchStore; herdr: LaunchHerdr
         const row = await withSaneClock(found);
         const server = await herdr.readServer();
         if (row.state === "confirmed") {
-          const present = server.agents.some((agent) => agent.paneId === row.pane);
-          return present ? { row, adopted: false, reason: `already confirmed; if its work is finished, ${endAgentThenRelease(row.pane)}` }
+          const present = agentInPane(server, row.pane);
+          return present ? { row, adopted: false, reason: `already confirmed; if its work is finished, ${endAgentThenRelease(row.pane)}.${foreignNote(present)}` }
             : { row, adopted: false, reason: `The launch is confirmed but pane ${row.pane} is empty. If the agent is gone, release the launch` };
         }
         if (row.state !== "uncertain") throw new LaunchRefused(`The launch for ${session} is ${row.state}; wait for it, or restart the service to settle it`);

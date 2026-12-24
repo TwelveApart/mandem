@@ -55,6 +55,12 @@ test("the probe says why Herdr is not usable: not running, not compatible, or li
   await expect(probeHerdr(async () => "garbage")).rejects.toMatchObject({ reason: "unreadable" });
   const hanging = async (args: string[]): Promise<unknown> => { if (args[0] === "status") return running; throw new HerdrUnavailable("timeout", "did not answer in time"); };
   await expect(probeHerdr(hanging)).rejects.toMatchObject({ reason: "listing_failed", message: expect.stringContaining("agent list") });
+  // Every wake needs both listings, so the probe asks for both.
+  const asked: string[] = [];
+  await probeHerdr(async (args) => { asked.push(args.join(" ")); return args[0] === "status" ? running : { result: {} }; });
+  expect(asked).toEqual(["status server --json", "agent list", "pane list"]);
+  const panes = async (args: string[]): Promise<unknown> => { if (args[0] === "status") return running; if (args[0] === "pane") throw new HerdrUnavailable("timeout", "did not answer in time"); return { result: {} }; };
+  await expect(probeHerdr(panes)).rejects.toMatchObject({ reason: "listing_failed", message: expect.stringContaining("pane list") });
 });
 
 test("only the probe sets the state: a failed call asks for a probe, and a call that works changes nothing", async () => {

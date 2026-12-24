@@ -15,7 +15,7 @@ export function createSqliteWakeStore(db: Database): WakeStore {
           attempts = attempts + 1, last_error = excluded.last_error`).run(wake.topic, wake.id, wake.id, wake.type === "stream.need" ? 1 : 0, at, error);
     },
     async failedAgain(topic, error) { db.query("UPDATE session_wakes SET attempts = attempts + 1, last_error = ? WHERE topic = ?").run(error, topic); },
-    async remove(topic) { db.query("DELETE FROM session_wakes WHERE topic = ?").run(topic); },
+    async remove(topic, upToId) { db.query("DELETE FROM session_wakes WHERE topic = ? AND CAST(last_id AS INTEGER) <= CAST(? AS INTEGER)").run(topic, upToId); },
     async list() {
       return db.query<Stored, []>("SELECT * FROM session_wakes ORDER BY first_failure_at, rowid").all()
         .map((row): PendingWake => ({ topic: row.topic, firstId: row.first_id, lastId: row.last_id, messages: row.messages, urgent: row.urgent === 1,

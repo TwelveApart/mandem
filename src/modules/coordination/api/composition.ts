@@ -118,6 +118,7 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
   const rawRunAsync = herdrOptions?.runAsync ?? (herdrOptions?.run ? async (args: string[]) => herdrOptions.run?.(args) : command?.runAsync);
   const connection = herdrOptions && rawRunAsync ? createHerdrConnection({
     probe: () => probeHerdr(rawRunAsync), now, ...(herdrOptions.probeIntervalMs ? { intervalMs: herdrOptions.probeIntervalMs } : {}), onConnected: retryWakes,
+    onProbed: () => { if (wake.dispatcher?.needsRetry()) retryWakes(); },
     onChange: (link) => console.error(`mandem: Herdr is ${link.state}${link.reason ? `: ${link.reason}` : ""}`),
   }) : undefined;
   /** A call that fails as unavailable asks the connection for a probe at once. Only the probe changes the state. */

@@ -69,6 +69,7 @@ it("does not call a claimed session missing while Herdr cannot be read, but stil
   f.failActivity();
   const report = await f.monitor.check();
   expect(report.diagnostics.join(" ")).toContain("Herdr unavailable");
+  expect(report.diagnostics.join(" ")).not.toContain("Herdr state missing");
   expect(report.claims).toMatchObject([{ stream: "issue:56", reason: "Claim does not match registered stream" }]);
   expect(report.stalled).toEqual([]);
 });
