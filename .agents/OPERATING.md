@@ -165,25 +165,34 @@ Agents review and merge the work. The operator does not approve individual merge
 
 A pull request merges only after a fresh session reviews its exact head and finds nothing that must
 be fixed. The reviewer did not write or revise the change and receives no conversation from its
-author. An author never reviews its own pull request. A review is clean when it has no must-fix
-finding. The author fixes the other findings, or files each as a separate issue, before the merge.
-A review covers the full diff against `main`; after a retarget, get a fresh review even if the head
+author. An author never reviews its own pull request. A review is clean when no finding that counts
+is a `blocker` or a `major`; code derives that verdict from the findings (see below). The author
+fixes the other findings, or files each as a separate issue, before the merge, and the merge command
+asks for the link of each issue. A review covers the full diff against `main`; after a retarget, get a fresh review even if the head
 is the same.
 
 The verdict is a GitHub commit status named `independent-review` on the reviewed head. The
 orchestrating agent records it with:
 
     bun run review:record -- --repository TwelveApart/mandem --pull-request <number> --head <full-sha> \
-      --verdict clean --author-session <name> --reviewer-session <name> --review-file <path>
+      --author-session <name> --reviewer-session <name> --review-file <path>
 
-Repeat `--author-session` for every session that wrote or revised the change. Use `--verdict
-changes-required` for a review that found something that must be fixed. The command refuses a
+The review file is a report in the form of the shared `staff-engineer-review` skill: the lines
+`Verdict:`, `Reviewed:` (the full head commit) and `Review: first | repeat`, a blank line, then `No
+findings.` or numbered findings, each with `Severity` (`blocker`, `major`, `minor`), `Evidence`
+(`proved`, `inferred`), `Counts` (`yes`, `no`, with a `Counts reason` when `no`), `Location`,
+`Consequence` and `Fix`. Text after the last finding is free. The command reads the report strictly
+and derives the verdict: `changes-required` when a finding with `Counts: yes` is a `blocker` or a
+`major`, otherwise `clean`. There is no `--verdict` flag. It refuses a report whose own `Verdict:`
+disagrees with its findings, one with `Reviewed: none`, and one that did not review `--head`.
+It also refuses a report that is not in the form, and says on which line. Repeat `--author-session`
+for every session that wrote or revised the change. The command refuses a
 reviewer who is also an author (ignoring case), an empty author list, a missing or empty review file,
 a pull request that is not open or does not target `main`, and a head that is not the pull request's
 current head. Name the repository as `TwelveApart/mandem`; the old name `BrandonJF/mandem` may fail.
 It first posts the review text as a pull request comment that names the head, the reviewer, the
-authors and the SHA-256 of the text. Then it posts the status, which links to that comment. A status
-is `success` for a clean review and `failure` for changes-required. If the comment fails, no status
+authors, the line `Review format: typed-1` and the SHA-256 of the text. Then it posts the status, which
+links to that comment. A status is `success` for a clean review and `failure` for changes-required. If the comment fails, no status
 is posted. If the status fails, the comment stays and the command says so; run it again.
 
 A later verdict on the same head replaces the earlier one, because the newest status decides. A new
@@ -193,15 +202,25 @@ and then ask for the review. The orchestrating agent also adds a
 short note to the native issue with `git issue comment`, naming the verdict, the head and the comment
 link. No code reads that note.
 
+Every finding that does not block needs an issue before the merge: each `minor`, and each finding with
+`Counts: no`, even a `blocker`, so that an old serious fault is not lost under a clean verdict. File
+the issues (one issue may hold several findings), and give each finding's link to the merge command
+with `--finding-issue <finding number>=<issue link>`, once for each finding. The merge commit lists the
+links.
+
 Merge through `bun run pr:merge:reviewed -- --repository TwelveApart/mandem --pull-request <number> --head
-<full-sha>`. The command checks that the pull request is open, targets `main` and is still at that
+<full-sha> [--finding-issue <n>=<issue link> ...]`. The command checks that the pull request is open, targets `main` and is still at that
 head. It reads the newest `independent-review` status on that head and merges only when it is
-`success`, using GitHub's `--match-head-commit`. A missing, pending, error, failed or unreadable status
+`success`, using GitHub's `--match-head-commit`. It also reads the review comment that the status links
+to, and merges only when the comment is in the typed form, its text still has the digest it was
+recorded with, the report reviewed this head, and every finding that does not block has an issue that
+exists. A comment in the old form is refused, and the review is recorded again. A missing, pending,
+error, failed, unreadable or untyped status or comment
 refuses, and the message says what to do next. GitHub also refuses the merge until
 `repository-quality` passes on that head.
 
-The comment records who reviewed, and the status does not. The merge command reads only the status,
-so it cannot check who reviewed.
+The comment records who reviewed, and the status does not. The merge command reads the report from the
+comment, but it does not check who reviewed.
 `review:record` refuses a reviewer who is an author, but anyone with write access can also post the
 status directly. The orchestrating agent is responsible for naming every author session accurately and
 for posting the status only through `review:record`. Making `independent-review` a required check in

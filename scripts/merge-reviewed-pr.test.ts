@@ -2,8 +2,9 @@
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { fakeGithub, githubStatus } from "./fake-github";
-import { mergeReviewedPullRequest } from "./merge-reviewed-pr";
+import { sha256 } from "./check-approval";
+import { fakeGithub, githubStatus, typedReviewComment } from "./fake-github";
+import { mergeReviewedPullRequest, mergeTargetFromArguments } from "./merge-reviewed-pr";
 
 const head = "a".repeat(40);
 const older = "b".repeat(40);
@@ -12,12 +13,24 @@ const clean = githubStatus(11, "success", "independent-review", "2026-12-23T20:0
 const blocked = githubStatus(12, "failure", "independent-review", "2026-12-23T20:05:00Z");
 const cleanAgain = githubStatus(13, "success", "independent-review", "2026-12-23T20:10:00Z");
 
+const finding = (number: number, severity = "minor", counts = true): string =>
+  `${number}. the thing fails\n   Severity: ${severity}\n   Evidence: proved\n   Counts: ${counts ? "yes" : "no"}\n${counts ? "" : "   Counts reason: it was there before\n"}   Location: src/a.ts:${number}\n   Consequence: it breaks\n   Fix: mend it\n`;
+const reportOf = (findings: readonly string[] = [], verdict = "clean"): string =>
+  `Verdict: ${verdict}\nReviewed: ${head}\nReview: first\n\n${findings.length === 0 ? "No findings.\n" : findings.join("\n")}\nAutomated review. Checks run: none.\n`;
+/** Gives every status id used in this file a recorded review comment with the report, as `review:record` writes it. */
+function recorded(github: ReturnType<typeof fakeGithub>, text = reportOf()): ReturnType<typeof fakeGithub> {
+  for (const id of [11, 12, 13]) github.comments[id] = { body: typedReviewComment(head, text, sha256) };
+  return github;
+}
+const issueLink = (number: number): string => `https://github.com/TwelveApart/mandem/issues/${number}`;
+const issues = (...numbers: readonly number[]) => numbers.map((number, index) => ({ finding: index + 1, url: issueLink(number), issue: number }));
+
 const merges = (github: ReturnType<typeof fakeGithub>): readonly (readonly string[])[] =>
   github.calls.filter((call) => call.arguments_[1] === "merge").map((call) => call.arguments_);
 
 describe("reviewed PR merge", () => {
   it("merges with GitHub's atomic head match on a success status", async () => {
-    const github = fakeGithub(head);
+    const github = recorded(fakeGithub(head));
     github.statuses[head] = [clean];
     await mergeReviewedPullRequest(target, github.client);
     expect(merges(github)).toEqual([["pr", "merge", "65", "--repo", "TwelveApart/mandem", "--merge", "--match-head-commit", head]]);
@@ -31,7 +44,7 @@ describe("reviewed PR merge", () => {
   });
 
   it("merges changes-required then clean on the same head", async () => {
-    const github = fakeGithub(head);
+    const github = recorded(fakeGithub(head));
     github.statuses[head] = [cleanAgain, blocked, clean];
     await mergeReviewedPullRequest(target, github.client);
     expect(merges(github)).toHaveLength(1);
@@ -78,7 +91,7 @@ describe("reviewed PR merge", () => {
 
   it("refuses on a GitHub error or an unreadable answer and says to try again", async () => {
     for (const step of ["view", "statuses"] as const) {
-      const failing = fakeGithub(head);
+      const failing = recorded(fakeGithub(head));
       failing.statuses[head] = [clean];
       failing.failures[step] = "HTTP 502: Bad Gateway";
       await expect(mergeReviewedPullRequest(target, failing.client)).rejects.toThrow(/502.*Try again/u);
@@ -94,10 +107,115 @@ describe("reviewed PR merge", () => {
   });
 
   it("reports GitHub rejecting the atomic merge", async () => {
-    const github = fakeGithub(head);
+    const github = recorded(fakeGithub(head));
     github.statuses[head] = [clean];
     github.failures.merge = "Head branch was modified. Review and try the merge again.";
     await expect(mergeReviewedPullRequest(target, github.client)).rejects.toThrow(/Head branch was modified/u);
+  });
+
+  describe("the recorded review", () => {
+    const minor = finding(1);
+    const oldBlocker = finding(2, "blocker", false);
+
+    it("refuses a success status whose comment is in the old form, and says to record the review again", async () => {
+      const github = fakeGithub(head);
+      github.statuses[head] = [clean];
+      github.comments[11] = { body: "Independent review of head " + head + ": no must-fix findings.\n\n---\n\nNo findings.\n" };
+      await expect(mergeReviewedPullRequest(target, github.client)).rejects.toThrow(/not in the typed form.*Record the review again/u);
+      expect(merges(github)).toEqual([]);
+    });
+
+    it("refuses a success status with no review comment behind it, or a link that is not a comment of this pull request", async () => {
+      const none = fakeGithub(head);
+      none.statuses[head] = [clean];
+      await expect(mergeReviewedPullRequest(target, none.client)).rejects.toThrow(/Not Found|could not read the review comment/u);
+      const elsewhere = recorded(fakeGithub(head));
+      elsewhere.statuses[head] = [{ ...(clean as Record<string, unknown>), target_url: "https://example.test/not-a-comment" }];
+      await expect(mergeReviewedPullRequest(target, elsewhere.client)).rejects.toThrow(/does not link to a review comment of pull request 65/u);
+      const other = recorded(fakeGithub(head));
+      other.statuses[head] = [clean];
+      other.comments[11] = { body: typedReviewComment(head, reportOf(), sha256), issueNumber: 66 };
+      await expect(mergeReviewedPullRequest(target, other.client)).rejects.toThrow(/belongs to another pull request/u);
+      expect([...merges(none), ...merges(elsewhere), ...merges(other)]).toEqual([]);
+    });
+
+    it("refuses a comment whose text was edited after it was recorded", async () => {
+      const github = fakeGithub(head);
+      github.statuses[head] = [clean];
+      github.comments[11] = { body: typedReviewComment(head, reportOf(), sha256).replace("No findings.", "No findings!") };
+      await expect(mergeReviewedPullRequest(target, github.client)).rejects.toThrow(/changed after it was recorded/u);
+      expect(merges(github)).toEqual([]);
+    });
+
+    it("refuses a success status when the recorded report says a major finding counts", async () => {
+      const github = recorded(fakeGithub(head), reportOf([finding(1, "major")], "changes-required"));
+      github.statuses[head] = [clean];
+      await expect(mergeReviewedPullRequest(target, github.client)).rejects.toThrow(/blocker or major/u);
+      expect(merges(github)).toEqual([]);
+    });
+
+    it("refuses without a link for each finding that does not block, and lists them", async () => {
+      const github = recorded(fakeGithub(head), reportOf([minor, oldBlocker]));
+      github.statuses[head] = [clean];
+      github.issues[501] = false;
+      await expect(mergeReviewedPullRequest(target, github.client)).rejects.toThrow(/2 findings do not block.*1\. minor.*2\. blocker, does not count/su);
+      await expect(mergeReviewedPullRequest({ ...target, findingIssues: issues(501).slice(0, 1) }, github.client)).rejects.toThrow(/1 finding does not block.*2\. blocker/su);
+      expect(merges(github)).toEqual([]);
+    });
+
+    it("refuses a link for a finding that does not exist", async () => {
+      const github = recorded(fakeGithub(head), reportOf([minor]));
+      github.statuses[head] = [clean];
+      github.issues[501] = false;
+      await expect(mergeReviewedPullRequest({ ...target, findingIssues: [...issues(501), { finding: 3, url: issueLink(501), issue: 501 }] }, github.client)).rejects.toThrow(/finding 3.*not a finding that needs an issue/u);
+    });
+
+    it("refuses a link to an issue that does not exist, or to a pull request, before merging", async () => {
+      const github = recorded(fakeGithub(head), reportOf([minor]));
+      github.statuses[head] = [clean];
+      await expect(mergeReviewedPullRequest({ ...target, findingIssues: issues(501) }, github.client)).rejects.toThrow(/issue 501 does not exist in TwelveApart\/mandem/u);
+      github.issues[501] = true;
+      await expect(mergeReviewedPullRequest({ ...target, findingIssues: issues(501) }, github.client)).rejects.toThrow(/501 is a pull request, not an issue/u);
+      expect(merges(github)).toEqual([]);
+    });
+
+    it("merges with the issue links in the merge commit body when every finding that does not block has one", async () => {
+      const github = recorded(fakeGithub(head), reportOf([minor, oldBlocker]));
+      github.statuses[head] = [clean];
+      github.issues[501] = false;
+      github.issues[502] = false;
+      await mergeReviewedPullRequest({ ...target, findingIssues: issues(501, 502) }, github.client);
+      expect(merges(github)).toEqual([[
+        "pr", "merge", "65", "--repo", "TwelveApart/mandem", "--merge", "--match-head-commit", head,
+        "--body", `Review finding 1 (minor): the thing fails -> ${issueLink(501)}\nReview finding 2 (blocker, does not count): the thing fails -> ${issueLink(502)}`,
+      ]]);
+    });
+
+    it("refuses a link that GitHub cannot answer for and says to try again", async () => {
+      const github = recorded(fakeGithub(head), reportOf([minor]));
+      github.statuses[head] = [clean];
+      github.issues[501] = false;
+      const run = github.client.run.bind(github.client);
+      github.client.run = async (arguments_, input) => ((arguments_[1] ?? "").endsWith("/issues/501") ? { exitCode: 1, output: "", errorOutput: "HTTP 502: Bad Gateway" } : run(arguments_, input));
+      await expect(mergeReviewedPullRequest({ ...target, findingIssues: issues(501) }, github.client)).rejects.toThrow(/502.*Try again/u);
+    });
+  });
+
+  describe("the command line", () => {
+    const base = ["--repository", "TwelveApart/mandem", "--pull-request", "65", "--head", head];
+
+    it("reads the head and any number of --finding-issue flags", () => {
+      expect(mergeTargetFromArguments([...base, "--finding-issue", `1=${issueLink(7)}`, "--finding-issue", `2=${issueLink(7)}`])).toEqual({ ...target, findingIssues: [{ finding: 1, issue: 7, url: issueLink(7) }, { finding: 2, issue: 7, url: issueLink(7) }] });
+      expect(mergeTargetFromArguments(base).findingIssues).toEqual([]);
+    });
+
+    it("refuses a missing, duplicate or unknown flag, a bad link and a dangling flag", () => {
+      expect(() => mergeTargetFromArguments(base.slice(0, 4))).toThrow(/missing, duplicate, or unknown flags/u);
+      expect(() => mergeTargetFromArguments([...base, "--head", head])).toThrow(/missing, duplicate, or unknown flags/u);
+      expect(() => mergeTargetFromArguments([...base, "--issue", "x"])).toThrow(/missing, duplicate, or unknown flags/u);
+      expect(() => mergeTargetFromArguments([...base, "--finding-issue"])).toThrow(/missing, duplicate, or unknown flags/u);
+      expect(() => mergeTargetFromArguments([...base, "--finding-issue", "1=https://example.test/x"])).toThrow(/must be an issue of TwelveApart\/mandem/u);
+    });
   });
 
   it("rejects bad arguments before any GitHub call", () => {
