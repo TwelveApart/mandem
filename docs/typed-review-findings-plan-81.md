@@ -12,10 +12,11 @@ How to see it work: record a report with one `minor` finding and the command pos
 
 - [x] (2026-12-24) Read #81 and its newest comment, TwelveApart/skills#39 (head 4f291b3412751002e980d43f7b00308993bb06a5), `scripts/record-review.ts`, `scripts/merge-reviewed-pr.ts`, `scripts/independent-review-github.ts` and `src/modules/architecture-standard/domain/independent-review.ts`.
 - [x] (2026-12-24) This plan written and pushed. Nothing else is built.
-- [ ] Milestone 1: the pure report parser and the verdict rule, tests first.
-- [ ] Milestone 2: `review:record` reads the report, drops `--verdict`, and writes a comment that carries the report in a form a program can read.
-- [ ] Milestone 3: `pr:merge:reviewed` reads the recorded report back and requires an issue link for each finding that does not block.
-- [ ] Milestone 4: `.agents/OPERATING.md` and `docs/development/repository-hooks.md`; the plan's outcome; the reporter on the final head; the pull request.
+- [x] (2026-12-24) Milestone 1: the pure report parser and the verdict rule (`domain/review-report.ts`), 32 tests.
+- [x] (2026-12-24) Milestone 2: `review:record` reads the report, has no `--verdict`, and writes the format line and the count to file.
+- [x] (2026-12-24) Milestone 3: `pr:merge:reviewed` reads the recorded report back, checks its digest, and requires an issue link for each finding that does not block.
+- [x] (2026-12-24) Milestone 4: `.agents/OPERATING.md` and `docs/development/repository-hooks.md`.
+- [ ] The reporter on the final head, the pull request and its independent review.
 
 ## Surprises & Discoveries
 
@@ -57,7 +58,14 @@ Each decision below is one the coordinating session should confirm or change bef
 
 ## Outcomes & Retrospective
 
-Not started. Write this when the pull request is ready: what was built, what is left, and what the review changed.
+Built as planned, with no legacy path. What a reviewer will notice:
+
+- A finding label outside a numbered finding in the free text is refused, so a finding written in the wrong form (for example `**2.**`) cannot be dropped silently under a `clean` verdict.
+- The comment's `issue_url` is checked as well as the link, so a comment from another pull request cannot stand in.
+- A session or model name on two lines is refused at record time, so it cannot forge a header line.
+- Read-only checks against GitHub: a pull-request comment's `issue_url` ends in the pull request's number, an issue answers without a `pull_request` key and a pull request with one, and a missing issue answers 404.
+
+Left for later, and named so they are not lost: checking that `Review: repeat` matches an earlier review, and checking that an issue describes its finding.
 
 ## Context and Orientation
 
@@ -100,7 +108,7 @@ Milestone 4 updates the two documents that describe the rule and the plan's outc
 
 Work in a worktree on a branch from `main` named for the code, not this plan's branch. For each milestone, write the tests first and watch them fail:
 
-    bunx vitest run src/modules/architecture-standard/tests/review-report.test.ts   (milestone 1)
+    bunx vitest run src/modules/architecture-standard/domain/review-report.test.ts   (milestone 1; the merge rules are in independent-review.test.ts beside it)
     bunx vitest run scripts/record-review.test.ts   (milestone 2)
     bunx vitest run scripts/merge-reviewed-pr.test.ts   (milestone 3)
 

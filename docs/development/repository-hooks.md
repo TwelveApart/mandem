@@ -25,10 +25,12 @@ issue. The command validates the plan, ruleset, implementation commit, clean tra
 local/remote issue-ref match before its first GitHub write.
 
 A pull request merges after a fresh session that did not write it reviews its exact head and finds
-nothing that must be fixed. Record that verdict with `bun run review:record`, which posts the review
+nothing that must be fixed. Record that review with `bun run review:record`, which reads the report in
+the shared skill's form, derives the verdict from its findings and posts the review
 text as a pull request comment and an `independent-review` commit status on the head. Then run `bun
 run pr:merge:reviewed -- --repository TwelveApart/mandem --pull-request <number> --head <full-sha>`. The
 command refuses unless the pull request is open, targets `main` and is at that head, and the newest
 `independent-review` status on the head is `success`. It then asks GitHub to merge only if the head
 still matches. GitHub also requires `repository-quality` to pass. The operator does not approve
-individual merges. `.agents/OPERATING.md` has the full rule.
+individual merges. The merge also reads the recorded report back, and needs `--finding-issue
+<finding>=<issue link>` for each finding that does not block. `.agents/OPERATING.md` has the full rule.
