@@ -51,6 +51,7 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
   let retrying: Promise<void> | undefined;
   let possiblyDelivered = 0;
   let retryNext = false;
+  let rerun = false;
   const problem = (text: string, error: unknown) => options.onProblem?.(`${text}: ${error instanceof Error ? error.message : String(error)}`);
   /** Wakes whoever `wakeRoute` says, or nobody. Throws a reason when the wake failed, PossiblyDelivered when the prompt timed out. */
   async function deliver(topic: string, id: string, urgent: boolean, waiting: number): Promise<boolean> {
@@ -78,7 +79,6 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
       try {
         if (await messages.unacknowledgedSince(wake.topic, wake.firstId, session) === 0) { await store.remove(wake.topic, wake.lastId); continue; }
         await deliver(wake.topic, wake.lastId, wake.urgent, wake.messages);
-        await store.remove(wake.topic, wake.lastId);
       } catch (error) {
         if (error instanceof PossiblyDelivered) {
           noteDelivered(wake.topic, wake.lastId, error);
@@ -88,15 +88,27 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
         const text = error instanceof Error ? error.message : String(error);
         options.onFailure?.(`Message ${wake.lastId} for ${session}: ${text}`);
         try { await store.failedAgain(wake.topic, text); } catch (storeError) { problem(`Could not record the failed wake for ${wake.topic}`, storeError); }
+        continue;
       }
+      // The prompt went out. A database that cannot clear the row now is a problem to log, never a failed wake: a failure would prompt again.
+      try { await store.remove(wake.topic, wake.lastId); } catch (storeError) { problem(`Could not clear the wake for ${wake.topic}`, storeError); }
     }
+  }
+  /** One pass, then another while a live wake failed as unavailable after the pass read its list, or a pass was asked for meanwhile. */
+  async function passes(): Promise<void> {
+    do {
+      rerun = false;
+      retryNext = false;
+      await retryAll();
+    } while (!options.stopped?.() && (rerun || retryNext));
   }
   return {
     async attempt(message) {
       if (!message.topic.startsWith(prefix)) return;
+      let sent = false;
       try {
         // A prompt that went out says to read the inbox, so it covers the session's kept row up to this message.
-        if (await deliver(message.topic, message.id, message.type === "stream.need", 1)) await store.remove(message.topic, message.id);
+        sent = await deliver(message.topic, message.id, message.type === "stream.need", 1);
       } catch (error) {
         if (error instanceof PossiblyDelivered) { noteDelivered(message.topic, message.id, error); return; }
         if (error instanceof HerdrUnavailable) retryNext = true;
@@ -104,12 +116,14 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
         options.onFailure?.(`Message ${message.id} for ${message.topic.slice(prefix.length)}: ${text}`);
         try { await store.keep({ id: message.id, topic: message.topic, type: message.type }, options.now().toISOString(), text); }
         catch (storeError) { problem(`Could not keep the wake for message ${message.id}`, storeError); }
+        return;
       }
+      if (sent) try { await store.remove(message.topic, message.id); } catch (storeError) { problem(`Could not clear the wake for ${message.topic}`, storeError); }
     },
     needsRetry: () => retryNext,
     retryPending() {
-      retryNext = false;
-      retrying ??= retryAll().catch((error) => problem("A retry of the kept wakes failed", error)).finally(() => { retrying = undefined; });
+      if (retrying) { rerun = true; return retrying; }
+      retrying = passes().catch((error) => problem("A retry of the kept wakes failed", error)).finally(() => { retrying = undefined; });
       return retrying;
     },
     async pending() {

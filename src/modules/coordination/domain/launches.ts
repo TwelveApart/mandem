@@ -98,9 +98,9 @@ export function endAgentThenRelease(pane: string): string {
 
 /**
  * The first registered session on the stream (or with the requested name) whose agent is live, as a refusal.
- * An agent in the registered pane counts unless another session's open launch holds that pane: then the
- * registration is stale and the agent there is not this session's. A live agent with the session's name counts
- * wherever it is. Both ways out are offered, because a stale registration can be right to refuse too.
+ * An agent in the registered pane counts unless another session's open launch holds that pane and the agent has
+ * that launch's session name, which a confirmed launch gives it: then the registration is stale and the agent there
+ * is not this session's. Any other agent there counts. A live agent with the session's name counts wherever it is. Both ways out are offered, because a stale registration can be right to refuse too.
  */
 function registeredLive(registrations: readonly Registration[], server: LiveServer, open: readonly LaunchRow[]): string | undefined {
   for (const entry of registrations) {
@@ -113,7 +113,7 @@ function registeredLive(registrations: readonly Registration[], server: LiveServ
       return `The session ${entry.session} is registered${on} to pane ${entry.paneId}, where a live agent ${who} is running. If it is ${entry.session}'s agent, end it in pane ${entry.paneId}; if the registration is stale, register ${entry.session} again with its correct pane or stream. Then launch again.${foreignNote(inPane)}`;
     }
     const named = agentNamed(server, entry.session);
-    if (named) return `The session ${entry.session} is registered${on} and has a live agent named ${entry.session} in pane ${named.paneId}; end that agent in pane ${named.paneId}, or register ${entry.session} again with its correct pane or stream, then launch again.${foreignNote(named)}`;
+    if (named) return `The session ${entry.session} is registered${on} and has a live agent named ${entry.session} in pane ${named.paneId}; end that agent in pane ${named.paneId}, or register ${entry.session} again with its correct pane or stream, then launch again.${foreignNote(named, "name")}`;
   }
   return undefined;
 }
@@ -142,8 +142,9 @@ export function refusalBeforeReserve(
       return `Pane ${request.pane} is labelled for the session ${label}, so Mandem would name its agent ${label}, not ${request.session}; use another pane`;
     }
   }
-  if (agentNamed(server, request.session)) {
-    return `A live agent named ${request.session} already exists; inspect it before launching`;
+  const sameName = agentNamed(server, request.session);
+  if (sameName) {
+    return `A live agent named ${request.session} already exists; inspect it before launching${foreignNote(sameName, "name") && "."}${foreignNote(sameName, "name")}`;
   }
   if (agentInPane(server, request.pane)) {
     return `Pane ${request.pane} already has a live agent; inspect it before launching`;
@@ -213,6 +214,6 @@ export function releaseProblem(row: LaunchRow, server: LiveServer, now: Date): s
     return `An agent is running in pane ${row.pane}; recover the launch if it is the launched agent, otherwise ${endAgentThenRelease(row.pane)}.${foreignNote(inPane)}`;
   }
   const named = agentNamed(server, row.session);
-  if (named) return `A live agent named ${row.session} is running in pane ${named.paneId}, not in the launch's pane; ${endAgentThenRelease(named.paneId)}.${foreignNote(named)}`;
+  if (named) return `A live agent named ${row.session} is running in pane ${named.paneId}, not in the launch's pane; ${endAgentThenRelease(named.paneId)}.${foreignNote(named, "name")}`;
   return undefined;
 }
