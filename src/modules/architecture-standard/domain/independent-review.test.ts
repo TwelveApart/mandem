@@ -5,6 +5,7 @@ import {
   assertReviewInput,
   decideFindings,
   decideMerge,
+  issueProblem,
   mergeBody,
   openOnMainProblem,
   parseFindingIssue,
@@ -31,7 +32,7 @@ const input: ReviewInput = {
   reviewerModel: null,
   reviewText: cleanText,
 };
-const pr: PullRequestFacts = { state: "OPEN", baseRefName: "main", headRefOid: head };
+const pr: PullRequestFacts = { state: "OPEN", baseRefName: "main", headRefOid: head, title: "A change", closingIssues: [] };
 
 /** A status in the shape that GitHub's "list commit statuses" endpoint returns. */
 const status = (id: number, state: string, context: string, createdAt: string): unknown => ({
@@ -102,7 +103,11 @@ describe("GitHub response parsing", () => {
   it("parses statuses and pull request facts in GitHub's shape", () => {
     const parsed = parseCommitStatuses([status(2, "success", reviewContext, "2026-12-23T20:00:00Z")]);
     expect(parsed).toEqual([{ id: 2, state: "success", context: reviewContext, createdAt: "2026-12-23T20:00:00Z", targetUrl: "https://github.com/TwelveApart/mandem/pull/65#issuecomment-1" }]);
-    expect(parsePullRequestFacts({ state: "OPEN", baseRefName: "main", headRefOid: head })).toEqual(pr);
+    expect(parsePullRequestFacts({ state: "OPEN", baseRefName: "main", headRefOid: head })).toEqual({ ...pr, title: "", closingIssues: [] });
+    expect(parsePullRequestFacts({ state: "OPEN", baseRefName: "main", headRefOid: head, title: "A change", closingIssuesReferences: [{ number: 81, repository: { name: "mandem", owner: { login: "TwelveApart" } } }, { number: 82 }] })).toEqual({
+      ...pr,
+      closingIssues: [{ number: 81, repository: "TwelveApart/mandem" }, { number: 82, repository: undefined }],
+    });
   });
 
   it("refuses shapes it cannot read", () => {
@@ -256,9 +261,39 @@ describe("the recorded review the merge reads back", () => {
     }
   });
 
-  it("writes a merge body that lists each issue, or none when there is nothing to list", () => {
+  it("writes a merge body that keeps the pull request's title and lists each issue, or none when there is nothing to list", () => {
     const parsed = report(finding(1, "minor"), finding(2, "blocker", false));
-    expect(mergeBody(parsed, [link(1, 9), link(2, 9)])).toBe("Review finding 1 (minor): the thing fails -> https://github.com/TwelveApart/mandem/issues/9\nReview finding 2 (blocker, does not count): the thing fails -> https://github.com/TwelveApart/mandem/issues/9");
-    expect(mergeBody(parseReviewReport(cleanText), [])).toBeUndefined();
+    expect(mergeBody("A change", parsed, [link(1, 9), link(2, 9)])).toBe("A change\n\nReview finding 1 (minor) -> https://github.com/TwelveApart/mandem/issues/9\nReview finding 2 (blocker, does not count) -> https://github.com/TwelveApart/mandem/issues/9");
+    expect(mergeBody("A change", parseReviewReport(cleanText), [])).toBeUndefined();
+  });
+
+  it("leaves the finding's text out of the merge body, so a closing keyword in a summary cannot close an issue", () => {
+    const risky = parseReviewReport(`${textWith(finding(1, "minor")).replace("the thing fails", "a retry of the command that closes #64 fails")}`);
+    const body = mergeBody("A change", risky, [link(1, 9)]) ?? "";
+    expect(body).not.toMatch(/closes|#64|retry/u);
+    expect(body).toContain("Review finding 1 (minor) -> https://github.com/TwelveApart/mandem/issues/9");
+  });
+
+  describe("an issue that can hold a finding", () => {
+    const open = { state: "open", repository_url: "https://api.github.com/repos/TwelveApart/mandem" };
+    const problem = (answer: unknown, closing: PullRequestFacts["closingIssues"] = []) => issueProblem(answer, 501, "TwelveApart/mandem", closing);
+
+    it("accepts an open issue of this repository that the pull request does not close", () => {
+      expect(problem(open)).toBeUndefined();
+      expect(problem(open, [{ number: 7, repository: "TwelveApart/mandem" }, { number: 501, repository: "Other/repo" }])).toBeUndefined();
+    });
+
+    it("refuses a pull request, a closed issue, an issue of another repository and an issue that the pull request closes", () => {
+      expect(problem({ ...open, pull_request: {} })).toMatch(/501 is a pull request, not an issue/u);
+      expect(problem({ ...open, state: "closed" })).toMatch(/issue 501 is closed.*open issue in TwelveApart\/mandem/u);
+      expect(problem({ ...open, repository_url: "https://api.github.com/repos/Other/repo" })).toMatch(/issue 501 is in Other\/repo, not TwelveApart\/mandem/u);
+      expect(problem(open, [{ number: 501, repository: "TwelveApart/mandem" }])).toMatch(/closed by this pull request.*another open issue/u);
+      expect(problem(open, [{ number: 501, repository: undefined }])).toMatch(/closed by this pull request/u);
+    });
+
+    it("refuses an answer it cannot read", () => {
+      expect(problem({ state: "open" })).toMatch(/does not say which repository/u);
+      expect(problem("nope")).toMatch(/could not be read/u);
+    });
   });
 });

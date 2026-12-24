@@ -43,6 +43,40 @@ describe("parseReviewReport", () => {
     expect(() => parseReviewReport(`${header()}No findings.\n\n  Counts: yes\n`)).toThrow(/outside a finding/u);
   });
 
+  it("joins a first sentence that is wrapped onto lines indented four or more spaces, and refuses a label indented by four", () => {
+    const wrapped = `${header()}1. the empty list case fails when\n    the list comes from a retry\n   Severity: minor\n   Evidence: proved\n   Counts: yes\n   Location: a.ts:1\n   Consequence: c\n   Fix: f\n`;
+    expect(parseReviewReport(wrapped).findings[0]?.summary).toBe("the empty list case fails when the list comes from a retry");
+    const misIndented = `${header()}1. fails\n    Severity: minor\n   Evidence: proved\n   Counts: yes\n   Location: a.ts:1\n   Consequence: c\n   Fix: f\n`;
+    expect(() => parseReviewReport(misIndented)).toThrow(/line 6.*looks like a label.*exactly three spaces/u);
+  });
+
+  it("refuses a finding label after free text, whatever list, quote or bold marker it comes behind (#88 item 2)", () => {
+    const after = (text: string): string => `${header("changes-required")}${finding(1, { Severity: "minor" })}\nSome prose after the finding.\n${text}\n`;
+    const forms = [
+      "2. data loss\n   - Severity: blocker",
+      "- **Severity:** blocker",
+      "**Severity**: blocker",
+      "> Severity: blocker",
+      "* Counts: yes",
+      "1) Fix: change it",
+      "   `Location: a.ts:1`",
+      "__Consequence__: data is lost",
+      "    severity: blocker",
+      "## Counts reason: old",
+    ];
+    for (const form of forms) expect(() => parseReviewReport(after(form)), form).toThrow(/finding label.*outside a finding/u);
+  });
+
+  it("refuses a second finding that is indented into the first one's value, instead of absorbing it", () => {
+    const text = `${header("changes-required")}${finding(1)}`.replace("   Fix: check for empty first", "   Fix: check for empty first\n    2. data loss\n       Severity: blocker\n       Counts: yes");
+    expect(() => parseReviewReport(text)).toThrow(/line \d+.*finding label.*inside the value of Fix/u);
+  });
+
+  it("still accepts free text that merely mentions a label word, and a numbered list after prose", () => {
+    const text = `${header()}${finding(1)}\nThe severity of each finding is above. Counts were checked by hand.\n\n1. first check\n2. second check\n- a bullet\n`;
+    expect(parseReviewReport(text).findings).toHaveLength(1);
+  });
+
   const malformed: readonly (readonly [string, string, RegExp])[] = [
     ["a missing first line", "Reviewed: x\n", /line 1.*Verdict/u],
     ["a verdict outside the list", header("Clean") + "No findings.\n", /line 1.*clean or changes-required/u],
@@ -94,6 +128,14 @@ describe("the verdict that follows from the findings", () => {
   it("lists the findings that need an issue: every minor and every finding that does not count", () => {
     const parsed = report([finding(1, { Severity: "major" }), finding(2), finding(3, { Severity: "blocker", Counts: "no", "Counts reason": "old" }), finding(4, { Severity: "minor", Counts: "no", "Counts reason": "old" })].join("\n"), "changes-required");
     expect(findingsNeedingIssues(parsed.findings).map((entry) => entry.number)).toEqual([2, 3, 4]);
+  });
+
+  it("tells how many findings were read when a changes-required verdict has no blocking finding, so a missing one is checked for first", () => {
+    const one = only({ Severity: "minor" }, "changes-required");
+    expect(() => assertReportConsistent(one)).toThrow(/1 finding was read.*Check that none is missing before changing the verdict/u);
+    const two = report([finding(1), finding(2)].join("\n"), "changes-required");
+    expect(() => assertReportConsistent(two)).toThrow(/2 findings were read \(1, 2\)/u);
+    expect(() => assertReportConsistent(parseReviewReport(`${header("changes-required")}No findings.\n`))).toThrow(/No findings were read/u);
   });
 
   it("refuses a report whose own verdict disagrees, and names the finding that forces the verdict", () => {

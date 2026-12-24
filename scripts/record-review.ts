@@ -81,8 +81,9 @@ async function post(gh: GhClient, path: string, body: unknown): Promise<{ readon
 
 /**
  * Posts the review text as a comment that names the head, reviewer, authors and digest, then posts the status
- * that links to it. The status is the only record the merge command reads. No status is posted when the
- * comment fails, and nothing is posted unless the head is the pull request's current head.
+ * that links to it. The merge command reads the status, then the report in the comment that the status links to, so
+ * the comment must stay as it was posted. No status is posted when the comment fails, and nothing is posted unless the
+ * head is the pull request's current head.
  */
 export async function recordReview(request: ReviewRequest, gh: GhClient): Promise<{ readonly commentUrl: string; readonly verdict: ReviewVerdict }> {
   let input: ReviewInput;

@@ -21,10 +21,18 @@ export interface ReviewInput {
   readonly reviewText: string;
 }
 
+/** An issue that merging the pull request closes. The repository is `owner/name`, or undefined when GitHub did not say. */
+export interface ClosingIssue {
+  readonly number: number;
+  readonly repository: string | undefined;
+}
+
 export interface PullRequestFacts {
   readonly state: string;
   readonly baseRefName: string;
   readonly headRefOid: string;
+  readonly title: string;
+  readonly closingIssues: readonly ClosingIssue[];
 }
 
 export interface CommitStatus {
@@ -116,7 +124,18 @@ export function parsePullRequestFacts(value: unknown): PullRequestFacts {
     state: text(source, "state", "pull request"),
     baseRefName: text(source, "baseRefName", "pull request"),
     headRefOid: text(source, "headRefOid", "pull request"),
+    title: typeof source.title === "string" ? source.title : "",
+    closingIssues: Array.isArray(source.closingIssuesReferences) ? source.closingIssuesReferences.flatMap(closingIssue) : [],
   };
+}
+
+function closingIssue(value: unknown): readonly ClosingIssue[] {
+  if (typeof value !== "object" || value === null || !("number" in value) || typeof value.number !== "number") return [];
+  const repository = "repository" in value && typeof value.repository === "object" && value.repository !== null ? value.repository : undefined;
+  const name = repository && "name" in repository && typeof repository.name === "string" ? repository.name : undefined;
+  const owner = repository && "owner" in repository && typeof repository.owner === "object" && repository.owner !== null ? repository.owner : undefined;
+  const login = owner && "login" in owner && typeof owner.login === "string" ? owner.login : undefined;
+  return [{ number: value.number, repository: name !== undefined && login !== undefined ? `${login}/${name}` : undefined }];
 }
 
 export function parseCommitStatuses(value: unknown): readonly CommitStatus[] {
@@ -257,11 +276,35 @@ export function decideFindings(report: ReviewReport, links: readonly FindingIssu
   return { allowed: true, reviewUrl: null };
 }
 
-/** The lines the merge commit carries, so a person can see which issue holds which finding. */
-export function mergeBody(report: ReviewReport, links: readonly FindingIssue[]): string | undefined {
+/**
+ * The merge commit's body: the pull request's title, which GitHub would otherwise put there, then one line for each
+ * finding that has an issue. The finding's own words are left out, because a closing keyword in a summary that reaches
+ * a commit on the default branch can close an issue that has nothing to do with it. The issue holds the text.
+ */
+export function mergeBody(title: string, report: ReviewReport, links: readonly FindingIssue[]): string | undefined {
   const lines = findingsNeedingIssues(report.findings).flatMap((finding) => {
     const link = links.find((candidate) => candidate.finding === finding.number);
-    return link ? [`Review finding ${finding.number} (${finding.severity}${finding.counts ? "" : ", does not count"}): ${finding.summary} -> ${link.url}`] : [];
+    return link ? [`Review finding ${finding.number} (${finding.severity}${finding.counts ? "" : ", does not count"}) -> ${link.url}`] : [];
   });
-  return lines.length === 0 ? undefined : lines.join("\n");
+  if (lines.length === 0) return undefined;
+  return title.trim() === "" ? lines.join("\n") : `${title}\n\n${lines.join("\n")}`;
+}
+
+/**
+ * Says why GitHub's answer for an issue cannot hold a finding, or nothing when it can. The issue must be an open issue
+ * of this repository, and not one that this pull request closes when it merges, or the finding would be tracked
+ * nowhere that stays open.
+ */
+export function issueProblem(answer: unknown, issue: number, repository: string, closing: readonly ClosingIssue[]): string | undefined {
+  if (typeof answer !== "object" || answer === null) return `issue ${issue} could not be read, so it cannot hold a finding. Give the link of another open issue in ${repository}.`;
+  if ("pull_request" in answer) return `${issue} is a pull request, not an issue. File an issue for the finding and give its link.`;
+  const url = "repository_url" in answer && typeof answer.repository_url === "string" ? answer.repository_url : undefined;
+  const where = url === undefined ? undefined : /\/repos\/([^/]+\/[^/]+)$/u.exec(url)?.[1];
+  if (where === undefined) return `GitHub's answer for issue ${issue} does not say which repository it is in. Give the link of another open issue in ${repository}.`;
+  if (where.toLowerCase() !== repository.toLowerCase()) return `issue ${issue} is in ${where}, not ${repository}. It was probably moved. Give the link of an open issue in ${repository}.`;
+  if (!("state" in answer) || answer.state !== "open") return `issue ${issue} is closed, so it would not keep track of the finding. Give the link of an open issue in ${repository}.`;
+  if (closing.some((entry) => entry.number === issue && (entry.repository === undefined || entry.repository.toLowerCase() === repository.toLowerCase()))) {
+    return `issue ${issue} is closed by this pull request when it merges, so it would not keep track of the finding. Give the link of another open issue in ${repository}.`;
+  }
+  return undefined;
 }

@@ -128,7 +128,7 @@ describe("reviewed PR merge", () => {
     it("refuses a success status with no review comment behind it, or a link that is not a comment of this pull request", async () => {
       const none = fakeGithub(head);
       none.statuses[head] = [clean];
-      await expect(mergeReviewedPullRequest(target, none.client)).rejects.toThrow(/Not Found|could not read the review comment/u);
+      await expect(mergeReviewedPullRequest(target, none.client)).rejects.toThrow(/review comment 11 was not found.*Record the review again/su);
       const elsewhere = recorded(fakeGithub(head));
       elsewhere.statuses[head] = [{ ...(clean as Record<string, unknown>), target_url: "https://example.test/not-a-comment" }];
       await expect(mergeReviewedPullRequest(target, elsewhere.client)).rejects.toThrow(/does not link to a review comment of pull request 65/u);
@@ -187,8 +187,69 @@ describe("reviewed PR merge", () => {
       await mergeReviewedPullRequest({ ...target, findingIssues: issues(501, 502) }, github.client);
       expect(merges(github)).toEqual([[
         "pr", "merge", "65", "--repo", "TwelveApart/mandem", "--merge", "--match-head-commit", head,
-        "--body", `Review finding 1 (minor): the thing fails -> ${issueLink(501)}\nReview finding 2 (blocker, does not count): the thing fails -> ${issueLink(502)}`,
+        "--body", `A change\n\nReview finding 1 (minor) -> ${issueLink(501)}\nReview finding 2 (blocker, does not count) -> ${issueLink(502)}`,
       ]]);
+    });
+
+    it("keeps a closing keyword in a summary out of the merge commit, and the pull request's own title in it (#88 items 5 and 6)", async () => {
+      const github = recorded(fakeGithub(head), reportOf([minor.replace("the thing fails", "a retry of the command that closes #64 fails")]));
+      github.statuses[head] = [clean];
+      github.issues[501] = false;
+      github.pullRequest.title = "Fix the retry";
+      await mergeReviewedPullRequest({ ...target, findingIssues: issues(501) }, github.client);
+      const body = merges(github)[0]?.[9] ?? "";
+      expect(body).toBe(`Fix the retry\n\nReview finding 1 (minor) -> ${issueLink(501)}`);
+      expect(body).not.toMatch(/closes|#64/u);
+    });
+
+    it("says to record the review again when the review comment was deleted, and does not say to try again (#88 item 3)", async () => {
+      for (const text of ["gh: Not Found (HTTP 404)", "gh: Gone (HTTP 410)"]) {
+        const github = fakeGithub(head);
+        github.statuses[head] = [clean];
+        github.commentFailures[11] = text;
+        const failure: unknown = await mergeReviewedPullRequest(target, github.client).then(() => undefined, (error: unknown) => error);
+        expect(String(failure), text).toMatch(/review comment 11 was not found.*Record the review again with bun run review:record/su);
+        expect(String(failure)).not.toMatch(/Try again/u);
+        expect((failure as { exitCode?: number }).exitCode).toBe(1);
+      }
+    });
+
+    it("says to give another issue when a linked issue was deleted, deleted for good or moved out (#88 item 3)", async () => {
+      for (const text of ["gh: Not Found (HTTP 404)", "gh: Gone (HTTP 410)"]) {
+        const github = recorded(fakeGithub(head), reportOf([minor]));
+        github.statuses[head] = [clean];
+        github.issueFailures[501] = text;
+        const failure: unknown = await mergeReviewedPullRequest({ ...target, findingIssues: issues(501) }, github.client).then(() => undefined, (error: unknown) => error);
+        expect(String(failure), text).toMatch(/issue 501 does not exist in TwelveApart\/mandem.*another issue/su);
+        expect(String(failure)).not.toMatch(/Try again/u);
+        expect((failure as { exitCode?: number }).exitCode).toBe(1);
+      }
+    });
+
+    it("refuses a closed issue, an issue of another repository and an issue that this pull request closes (#88 item 4)", async () => {
+      const cases: readonly { readonly answer: Record<string, unknown>; readonly closing?: number; readonly message: RegExp }[] = [
+        { answer: { state: "closed" }, message: /issue 501 is closed.*open issue in TwelveApart\/mandem/su },
+        { answer: { repository_url: "https://api.github.com/repos/Other/repo" }, message: /issue 501 is in Other\/repo, not TwelveApart\/mandem/u },
+        { answer: {}, closing: 501, message: /issue 501 is closed by this pull request.*another open issue/su },
+      ];
+      for (const { answer, closing, message } of cases) {
+        const github = recorded(fakeGithub(head), reportOf([minor]));
+        github.statuses[head] = [clean];
+        github.issues[501] = false;
+        github.issueAnswers[501] = answer;
+        if (closing) github.pullRequest.closingIssuesReferences = [{ number: closing, repository: { name: "mandem", owner: { login: "TwelveApart" } } }];
+        await expect(mergeReviewedPullRequest({ ...target, findingIssues: issues(501) }, github.client)).rejects.toThrow(message);
+        expect(merges(github)).toEqual([]);
+      }
+    });
+
+    it("accepts an issue that the pull request closes in another repository's name", async () => {
+      const github = recorded(fakeGithub(head), reportOf([minor]));
+      github.statuses[head] = [clean];
+      github.issues[501] = false;
+      github.pullRequest.closingIssuesReferences = [{ number: 501, repository: { name: "other", owner: { login: "Someone" } } }];
+      await mergeReviewedPullRequest({ ...target, findingIssues: issues(501) }, github.client);
+      expect(merges(github)).toHaveLength(1);
     });
 
     it("refuses a link that GitHub cannot answer for and says to try again", async () => {
