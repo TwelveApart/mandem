@@ -58,7 +58,8 @@ export function createStreamMonitor(options: { sessions: StreamDirectory; store:
     }
     for (const session of sessions) {
       const binding = session.binding;
-      if (!binding) continue;
+      // With Herdr unreadable no session can be judged: one diagnostic says so, and none says "missing" per session.
+      if (!binding || !listed) continue;
       const live = state(session);
       if (live.kind !== "working" && live.kind !== "idle" && live.kind !== "done") {
         report.diagnostics.push(`${binding.stream}/${binding.session}: Herdr state ${live.kind}${live.kind === "unknown" ? ` (${live.raw})` : ""}`); continue;

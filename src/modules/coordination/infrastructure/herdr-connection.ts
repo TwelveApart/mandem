@@ -70,8 +70,8 @@ export function createHerdrCommand(options: HerdrCommandOptions = {}) {
 }
 
 /**
- * Is Herdr there, can Mandem talk to it, and does it answer a listing? `herdr status server --json` always exits 0 and
- * can answer while listings hang, so the probe also lists the agents, the call every read and wake depends on.
+ * Is Herdr there, can Mandem talk to it, and does it answer both listings? `herdr status server --json` always exits 0
+ * and can answer while listings hang, so the probe also lists the agents and the panes, which every read and wake needs.
  */
 export async function probeHerdr(runAsync: (args: string[], timeoutMs?: number) => Promise<unknown>): Promise<void> {
   const status = await runAsync(["status", "server", "--json"], 5_000);
@@ -80,10 +80,12 @@ export async function probeHerdr(runAsync: (args: string[], timeoutMs?: number) 
   if (status.compatible === false || status.endpoint_compatible === false) {
     throw new HerdrUnavailable("incompatible", `The herdr server${typeof status.version === "string" ? ` ${status.version}` : ""} is not compatible with this command`);
   }
-  try { await runAsync(["agent", "list"], 5_000); }
-  catch (error) {
-    if (error instanceof HerdrUnavailable && (error.reason === "server_not_running" || error.reason === "command_missing")) throw error;
-    throw new HerdrUnavailable("listing_failed", `herdr agent list failed: ${error instanceof Error ? error.message : String(error)}`);
+  for (const listing of [["agent", "list"], ["pane", "list"]]) {
+    try { await runAsync(listing, 5_000); }
+    catch (error) {
+      if (error instanceof HerdrUnavailable && (error.reason === "server_not_running" || error.reason === "command_missing")) throw error;
+      throw new HerdrUnavailable("listing_failed", `herdr ${listing.join(" ")} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 }
 
@@ -100,6 +102,8 @@ export interface HerdrConnectionOptions {
   intervalMs?: number;
   /** Called each time a probe changes the state to `connected`, including the first time: a start of the service counts as a reconnect. */
   onConnected(): void;
+  /** Called after every probe that finds Herdr usable, whether or not the state changed. */
+  onProbed?(): void;
   /** Called with each change of state or of its reason, so the journal shows an outage. */
   onChange?(state: HerdrConnectionState): void;
 }
@@ -125,7 +129,11 @@ export function createHerdrConnection(options: HerdrConnectionOptions) {
   }
   function check(): Promise<void> {
     running ??= (async () => {
-      try { await options.probe(); change({ state: "connected" }); }
+      try {
+        await options.probe();
+        change({ state: "connected" });
+        try { options.onProbed?.(); } catch { /* a failing listener must not break the state */ }
+      }
       catch (error) { change({ state: "disconnected", reason: error instanceof Error ? error.message : String(error) }); }
       finally { running = undefined; first(); }
     })();

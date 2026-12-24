@@ -13,12 +13,12 @@ const request = (extra: Partial<LaunchRequest> = {}): LaunchRequest => ({
 
 const defaultPanes = [{ paneId: "w4:p1", cwd: "/work/a" }, { paneId: "w5:p1", cwd: "/work/b" }, { paneId: "w6:p1", cwd: "/work/a" }];
 
-function setup(agents: readonly FakeAgent[] = [], panes: readonly { paneId: string; label?: string; cwd?: string }[] = defaultPanes, malformed: { panes?: unknown[]; agents?: unknown[] } = {}) {
+function setup(agents: readonly FakeAgent[] = [], panes: readonly { paneId: string; label?: string; cwd?: string }[] = defaultPanes, malformed: { panes?: unknown[]; agents?: unknown[] } = {}, consumer?: string) {
   const db = new Database(":memory:");
   let time = Date.parse("2026-12-23T00:00:00Z");
   const store = createSqliteLaunchStore(db, () => new Date(time));
   const herdr = fakeHerdr(agents, panes, malformed);
-  const io = createHerdrPaneIo({ run: herdr.run, runAsync: herdr.runAsync });
+  const io = createHerdrPaneIo({ run: herdr.run, runAsync: herdr.runAsync, ...(consumer ? { consumer } : {}) });
   const registered: { session: string; role: string; pane: string; data?: Record<string, unknown> }[] = [];
   /** The registry as the service sees it: one entry per session, last write wins. */
   const registry = new Map<string, { session: string; stream?: string; paneId?: string }>();
@@ -393,4 +393,54 @@ test("a pane with a blank mandem: label does not stop a launch or a release", as
   expect(row.state).toBe("confirmed");
   f.herdr.run(["pane", "close", "w4:p1"]);
   expect((await f.launcher.release("builder-a", { confirmNoAgent: true })).state).toBe("released");
+});
+
+/** The service is named, so every old `mandem:` pane is foreign to it: a live agent there must still count as running. */
+const foreignWay = /labelled mandem:eng-a.*relabel the pane.*or end the agent/su;
+
+test("a launch, recover and release read a live agent in a foreign-labelled pane as running, never as an empty pane", async () => {
+  const f = setup([], defaultPanes, {}, "alpha");
+  await f.launcher.launch(request());
+  const agent = f.herdr.agents.find((candidate) => candidate.paneId === "w4:p1");
+  if (agent) agent.label = "mandem:eng-a"; // a person labelled the pane after the launch, or the service was named after it
+  const recovered = await f.launcher.recover("builder-a");
+  expect(recovered.reason).toMatch(foreignWay);
+  expect(recovered.reason).not.toMatch(/is empty/u);
+  await expect(f.launcher.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(foreignWay);
+  expect((await f.store.get("builder-a"))?.state).toBe("confirmed");
+});
+
+test("an uncertain launch whose pane holds an agent with a foreign label is not recovered as empty and is not released", async () => {
+  const f = setup([], defaultPanes, {}, "alpha");
+  f.start("fails");
+  await f.launcher.launch(request()).catch(() => undefined);
+  f.herdr.addAgent({ paneId: "w4:p1", kind: "codex", status: "idle", name: "builder-a", label: "mandem:eng-a", cwd: "/work/a" });
+  const recovered = await f.launcher.recover("builder-a");
+  expect(recovered.adopted).toBe(false);
+  expect(recovered.reason).toMatch(foreignWay);
+  f.advance(afterDeadline);
+  await expect(f.launcher.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(foreignWay);
+});
+
+test("release refuses when an agent that has the session's name runs in another pane with a foreign label", async () => {
+  const f = setup([], defaultPanes, {}, "alpha");
+  f.start("fails");
+  await f.launcher.launch(request()).catch(() => undefined);
+  f.advance(afterDeadline);
+  f.herdr.addAgent({ paneId: "w9:p1", kind: "codex", status: "idle", name: "builder-a", label: "mandem:eng-a", cwd: "/elsewhere" });
+  await expect(f.launcher.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(/named builder-a.*pane w9:p1.*labelled mandem:eng-a.*relabel the pane.*or end the agent/su);
+});
+
+test("a registered session whose live agent sits in a foreign-labelled pane still holds its stream, and so does a live agent that has its name there", async () => {
+  const f = setup([{ paneId: "w9:p2", kind: "codex", status: "working", name: "old", label: "mandem:old" }], defaultPanes, {}, "alpha");
+  f.registry.set("old", { session: "old", stream: "issue:1", paneId: "w9:p2" });
+  await expect(f.launcher.launch(request({ session: "new" }))).rejects.toThrow(/session old is registered on stream issue:1 to pane w9:p2.*labelled mandem:old.*relabel the pane.*or end the agent/su);
+  f.registry.set("old", { session: "old", stream: "issue:1", paneId: "w9:p7" }); // a stale pane ID, the agent has the name
+  await expect(f.launcher.launch(request({ session: "new" }))).rejects.toThrow(/live agent named old in pane w9:p2.*labelled mandem:old.*relabel the pane/su);
+  expect(f.herdr.starts).toHaveLength(0);
+});
+
+test("the refusal for a foreign pane says how a person gets out, when the consumer that owns the label no longer runs", async () => {
+  const f = setup([], [{ paneId: "w4:p1", cwd: "/work/a", label: "mandem:other" }], {}, "alpha");
+  await expect(f.launcher.launch(request())).rejects.toThrow(/mandem:other.*owns.*relabel or close the pane in Herdr/su);
 });

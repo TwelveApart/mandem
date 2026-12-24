@@ -127,6 +127,19 @@ test("a prompt that times out is sent once, shown in health, and not repeated as
   expect(inbox).toHaveLength(1);
 });
 
+test("one slow listing that fails a wake while Herdr is healthy is retried once by the next good probe", async () => {
+  const f = service({ agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }] });
+  await f.post("/sessions/register", { session: "eng", role: "engineer", data: { herdrPaneId: "w1:p1" } });
+  f.herdr.setFault({ paneListFailures: 1 }); // the wake's listing fails once; the probe's own listing then works
+  await f.post("/messages", { topic: "session:eng", type: "handoff", subject: "#64", sender: "orchestrator" });
+  await f.until(() => f.herdr.prompts.length === 1);
+  expect(f.herdr.prompts).toHaveLength(1);
+  await f.until(async () => (await f.health()).pendingWakes === 0);
+  expect(await f.health()).toMatchObject({ ok: true, herdr: "connected", pendingWakes: 0 });
+  await Bun.sleep(150);
+  expect(f.herdr.prompts).toHaveLength(1);
+});
+
 test("a pending wake is not delivered when its message was acknowledged meanwhile", async () => {
   const f = service({ agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }], down: true });
   await f.post("/sessions/register", { session: "eng", role: "engineer", data: { herdrPaneId: "w1:p1" } });

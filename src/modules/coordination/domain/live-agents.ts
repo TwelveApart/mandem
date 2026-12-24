@@ -2,8 +2,16 @@
 import { labelFor } from "./pane-labels";
 import type { LiveAgent } from "./streams";
 
-/** What Mandem reads from one Herdr server: live agents, and the panes it owns by label. */
+/**
+ * What Mandem reads from one Herdr server. The listing answers two questions, and each has its own names:
+ *
+ * - "May I act on this agent?" (wake, stall and claim checks, name matching for those): `agents`, which holds only
+ *   the agents outside another consumer's pane.
+ * - "Could an agent be running here?" (launch, recover, release, the registered-session check): `agentInPane` and
+ *   `agentNamed`, which also see the foreign agents. A foreign agent is not ours to act on, and is still running.
+ */
 export interface LiveServer {
+  /** Agents this service may act on: not those in a pane another consumer owns. */
   readonly agents: readonly LiveAgent[];
   /** Panes labelled `mandem:LABEL`. More than one pane for a label means that label is shared. */
   readonly owned: Readonly<Record<string, readonly string[]>>;
@@ -25,6 +33,8 @@ export interface LiveServer {
 
 export interface ForeignAgent {
   readonly paneId: string;
+  /** The pane's label, as Herdr has it. */
+  readonly label: string;
   readonly consumer?: string;
   readonly name?: string;
 }
@@ -33,6 +43,34 @@ export interface ForeignPane {
   readonly paneId: string;
   readonly label: string;
   readonly consumer?: string;
+}
+
+/** An agent that could be running, whoever owns its pane. `label` is present only for an agent in another consumer's pane. */
+export interface PresentAgent {
+  readonly paneId: string;
+  readonly name?: string;
+  readonly label?: string;
+}
+
+/** The agent in a pane, of any owner. Use it where the question is whether something could be running there. */
+export function agentInPane(server: LiveServer, paneId: string): PresentAgent | undefined {
+  const own = server.agents.find((agent) => agent.paneId === paneId);
+  if (own) return { paneId, ...(own.name === undefined ? {} : { name: own.name }) };
+  const other = server.foreign?.find((agent) => agent.paneId === paneId);
+  return other ? { paneId, label: other.label, ...(other.name === undefined ? {} : { name: other.name }) } : undefined;
+}
+
+/** The first agent with this name, of any owner. */
+export function agentNamed(server: LiveServer, name: string): PresentAgent | undefined {
+  const own = server.agents.find((agent) => agent.name === name);
+  if (own) return { paneId: own.paneId, name };
+  const other = server.foreign?.find((agent) => agent.name === name);
+  return other ? { paneId: other.paneId, name, label: other.label } : undefined;
+}
+
+/** The way out for an agent in another consumer's pane: it is not ours to end by label, so a person relabels the pane or ends it. */
+export function foreignNote(agent: PresentAgent): string {
+  return agent.label === undefined ? "" : ` The pane is labelled ${agent.label}, which this service does not own: relabel the pane in Herdr, or end the agent`;
 }
 
 export type AgentMatch =

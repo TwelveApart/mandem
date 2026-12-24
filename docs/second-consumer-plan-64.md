@@ -229,7 +229,8 @@ Nothing was started, stopped or changed. The one real server was untouched.
 2. **Herdr may be absent, at start or later. Only the probe changes the state.** The service never exits
    for want of Herdr. It keeps a connection state, `connected` or `disconnected`, with the time of the last
    change and the reason. Only a probe sets it, every 5 seconds. The probe asks `herdr status server --json`
-   and then lists the agents, because a Herdr whose status answers while its listings hang is not usable. An
+   and then lists the agents and the panes, because every wake needs both listings and a Herdr whose status
+   answers while a listing hangs is not usable. An
    answer of `server_not_running`, a missing command, a timeout, `compatible: false` or a failing listing is
    `disconnected`, each with its own reason. A call that fails as unavailable does not set the state: it asks
    for an immediate probe, which runs at most once at a time. A call that succeeds changes nothing, so a slow
@@ -237,14 +238,19 @@ Nothing was started, stopped or changed. The one real server was untouched.
    probe says otherwise. There is no cached failure, so a Herdr that returns is picked up without a restart.
    Each change is logged with its reason, so the journal shows an outage.
 3. **Wakes missed while disconnected are not lost, and each session is prompted once.** A wake that fails is
-   recorded in SQLite in `pending_wakes`, one row per session topic (first and newest message ID, how many
+   recorded in SQLite in `session_wakes`, one row per session topic (first and newest message ID, how many
    messages, whether one was a `stream.need`, first failure, attempts, last error). A prompt only says to read
    the inbox, so one prompt per session is enough, and the rows are bounded by the number of sessions. When a
    probe changes the state to `connected`, and when the service starts, each row is tried once, oldest first,
    with one prompt per session. `wakeRoute` decides who is prompted, as for a live wake: a session that was
    never registered but owns a pane is woken, and a row whose route says nobody is dropped. A row is dropped,
    without a prompt, when every message from its first failed one on has been acknowledged. A prompt that
-   succeeds also removes the session's row. A prompt that times out may have arrived, so it is recorded as
+   succeeds, live or in a retry, also removes the row, but only a row no newer than the message it covered: a
+   retry removes the row it read, never one that a newer message has updated meanwhile. A row whose messages
+   are all acknowledged is not counted in health and is cleared. A wake that failed as unavailable (not a stale
+   pane, not a timed-out prompt) is also tried once more by the next successful probe, so one slow listing
+   while Herdr is healthy does not leave it waiting for the next outage; a retry that fails does not ask again.
+   A prompt that times out may have arrived, so it is recorded as
    possibly delivered: logged and shown in health, removed from the rows, and never sent again by itself. The
    message stays in the inbox. Nothing loops: a wake that fails otherwise stays for the next reconnect and
    shows in health. A pending wake has no timer and no time limit: it waits until the next reconnect or
@@ -275,7 +281,21 @@ Nothing was started, stopped or changed. The one real server was untouched.
    name that a foreign agent already has, because Herdr's names are unique on a server. Agent names are unique
    on a Herdr server, so two consumers must not give two agents one session name; a consumer prefixes its
    names. A pane with a label that no consumer parses (blank, or a bracketed name that is not valid) is
-   logged and ignored.
+   logged and ignored. `mandem launch` does not label its pane, so an agent it started has no owner until a
+   person labels the pane: "never prompt, count or close another consumer's agent" holds only for labelled
+   panes. A foreign pane's refusal says that a person can relabel or close the pane in Herdr, so a label left by
+   a consumer that no longer runs locks nobody out.
+   **Two questions, kept apart.** A service reads the whole server, and its listing answers two different
+   questions, with two sets of names in the code. *"May I act on this agent?"* is answered by `agents`
+   (only agents outside another consumer's pane) for: the wake route, the stall and claim checks of the stream
+   monitor, name matching for those, and kills (which use owned labels). *"Could an agent be running here?"* is
+   answered by `agentInPane` and `agentNamed`, which also see the foreign agents, for: the launch's name check
+   and its pane check, the registered-session check (a registered pane on the stream, and a live agent with the
+   session's name), `recover` on a confirmed launch, `recoveryFor`, and `release`. Any agent in the launch's pane,
+   or in a registered pane on the stream, or with the session's name, refuses; `recover` never says a pane is
+   empty while any agent is in it. The message names the pane's label and gives both ways out: relabel the pane
+   in Herdr, or end the agent. Naming an existing service is therefore: stop it, relabel its panes
+   `mandem[NAME]:SESSION`, then start it with the name.
 7. **Install, update, remove, with one command.** `mandem service install|update|remove|status|rollback
    --consumer NAME`. Each first prints what it will do: the files it writes, the unit text, the commands
    it runs, and the backup it takes. It changes nothing until it is run again with `--apply`.
@@ -433,6 +453,12 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
   session, and `wakeRoute` decides who is woken (rule 3). Also fixed: stream claims while Herdr is unreadable,
   shutdown between wakes, a failing database write while keeping a wake, `mandem health` showing the reason, an
   empty `--port`, and the label in the shared-label message. The Herdr pane-ID statement is now "observed, not promised".
+
+- 2026-12-24: round 2 of the #78 review found that skipping foreign agents (right for wakes, stalls and kills) also
+  made launch, recover and release read a live agent in a foreign-labelled pane as "no agent". One list had served
+  two questions, so the plan now names them and the code has `agentInPane` and `agentNamed` for "could an agent be
+  running here?" (rule 6). Also: the probe lists panes too and a wake that failed as unavailable is retried once by
+  the next good probe; a live wake clears its row; a retry removes only the row it read (rule 3).
 
 ## Current result
 

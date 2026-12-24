@@ -14,7 +14,13 @@ export interface WakeDispatcher {
    * nothing throws, and a stopped service stops between sessions.
    */
   retryPending(): Promise<void>;
-  /** Sessions waiting for a reconnect, the oldest failure, and the prompts that may have arrived and were not repeated. */
+  /**
+   * True when a live wake failed as unavailable (not a stale pane, not a timed-out prompt) and no retry has run since.
+   * The next good probe then retries once, so one slow listing while Herdr is healthy does not wait for the next outage.
+   * A retry that fails does not set it again.
+   */
+  needsRetry(): boolean;
+  /** Sessions waiting for a reconnect (not those whose messages were all acknowledged), the oldest failure, and the prompts that may have arrived and were not repeated. */
   pending(): Promise<{ readonly count: number; readonly oldest?: string; readonly possiblyDelivered: number }>;
 }
 
@@ -44,17 +50,18 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
   const { store, herdr, sessions, messages } = options;
   let retrying: Promise<void> | undefined;
   let possiblyDelivered = 0;
+  let retryNext = false;
   const problem = (text: string, error: unknown) => options.onProblem?.(`${text}: ${error instanceof Error ? error.message : String(error)}`);
   /** Wakes whoever `wakeRoute` says, or nobody. Throws a reason when the wake failed, PossiblyDelivered when the prompt timed out. */
-  async function deliver(topic: string, id: string, urgent: boolean, waiting: number): Promise<void> {
+  async function deliver(topic: string, id: string, urgent: boolean, waiting: number): Promise<boolean> {
     const session = topic.slice(prefix.length);
     const registered = await sessions.get(session);
     const server = await herdr.readServer();
     const route = wakeRoute({ session, registered: registered !== undefined, urgent,
       ...(registered?.paneId ? { paneId: registered.paneId } : {}), ...server });
     if (route.kind === "fail") throw new Error(route.reason);
-    if (route.kind === "none") return;
-    try { await herdr.wake(route.paneId, topic, id, waiting); }
+    if (route.kind === "none") return false;
+    try { await herdr.wake(route.paneId, topic, id, waiting); return true; }
     catch (error) {
       if (error instanceof HerdrUnavailable && error.reason === "timeout") throw new PossiblyDelivered(`The prompt to pane ${route.paneId} timed out and may have arrived`);
       throw error;
@@ -69,13 +76,13 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
       if (options.stopped?.()) return;
       const session = wake.topic.slice(prefix.length);
       try {
-        if (await messages.unacknowledgedSince(wake.topic, wake.firstId, session) === 0) { await store.remove(wake.topic); continue; }
+        if (await messages.unacknowledgedSince(wake.topic, wake.firstId, session) === 0) { await store.remove(wake.topic, wake.lastId); continue; }
         await deliver(wake.topic, wake.lastId, wake.urgent, wake.messages);
-        await store.remove(wake.topic);
+        await store.remove(wake.topic, wake.lastId);
       } catch (error) {
         if (error instanceof PossiblyDelivered) {
           noteDelivered(wake.topic, wake.lastId, error);
-          try { await store.remove(wake.topic); } catch (storeError) { problem(`Could not clear the wake for ${wake.topic}`, storeError); }
+          try { await store.remove(wake.topic, wake.lastId); } catch (storeError) { problem(`Could not clear the wake for ${wake.topic}`, storeError); }
           continue;
         }
         const text = error instanceof Error ? error.message : String(error);
@@ -87,23 +94,34 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
   return {
     async attempt(message) {
       if (!message.topic.startsWith(prefix)) return;
-      try { await deliver(message.topic, message.id, message.type === "stream.need", 1); }
-      catch (error) {
+      try {
+        // A prompt that went out says to read the inbox, so it covers the session's kept row up to this message.
+        if (await deliver(message.topic, message.id, message.type === "stream.need", 1)) await store.remove(message.topic, message.id);
+      } catch (error) {
         if (error instanceof PossiblyDelivered) { noteDelivered(message.topic, message.id, error); return; }
+        if (error instanceof HerdrUnavailable) retryNext = true;
         const text = error instanceof Error ? error.message : String(error);
         options.onFailure?.(`Message ${message.id} for ${message.topic.slice(prefix.length)}: ${text}`);
         try { await store.keep({ id: message.id, topic: message.topic, type: message.type }, options.now().toISOString(), text); }
         catch (storeError) { problem(`Could not keep the wake for message ${message.id}`, storeError); }
       }
     },
+    needsRetry: () => retryNext,
     retryPending() {
+      retryNext = false;
       retrying ??= retryAll().catch((error) => problem("A retry of the kept wakes failed", error)).finally(() => { retrying = undefined; });
       return retrying;
     },
     async pending() {
-      const list = await store.list();
-      const oldest = list[0]?.firstFailureAt;
-      return { count: list.length, ...(oldest ? { oldest } : {}), possiblyDelivered };
+      const waiting = [];
+      for (const row of await store.list()) {
+        let unread = 1;
+        try { unread = await messages.unacknowledgedSince(row.topic, row.firstId, row.topic.slice(prefix.length)); } catch { /* count it: better to show a row than to hide one */ }
+        if (unread > 0) { waiting.push(row); continue; }
+        try { await store.remove(row.topic, row.lastId); } catch (error) { problem(`Could not clear the wake for ${row.topic}`, error); }
+      }
+      const oldest = waiting[0]?.firstFailureAt;
+      return { count: waiting.length, ...(oldest ? { oldest } : {}), possiblyDelivered };
     },
   };
 }

@@ -20,6 +20,9 @@ export interface FakeAgent {
  */
 export type StartBehavior = "ok" | "timeout-after-start" | "fails" | "blocked";
 
+/** `paneListFailures` makes the next that many `pane list` commands time out, then everything answers again. */
+export interface HerdrFault { incompatible?: boolean; listingFails?: boolean; promptTimesOut?: boolean; paneListFailures?: number }
+
 export interface FakeHerdr {
   readonly calls: string[][];
   readonly prompts: { readonly target: string; readonly text: string }[];
@@ -29,7 +32,7 @@ export interface FakeHerdr {
   /** Panes at a shell prompt whose agent can be started, and what the next start does. */
   setStart(behavior: StartBehavior): void;
   /** Breaks one thing while the rest answers, as a half-working Herdr does. */
-  setFault(fault: { incompatible?: boolean; listingFails?: boolean; promptTimesOut?: boolean }): void;
+  setFault(fault: HerdrFault): void;
   /** While down, every command fails as real Herdr does with no server, and `status server` says not running. */
   setDown(down: boolean): void;
   /** Puts an agent into the fake, as a person opening one in a pane would. */
@@ -103,7 +106,7 @@ export function fakeHerdr(
   const workspaceFilter = (args: string[]): string | undefined => args[args.indexOf("--workspace") + 1];
 
   let down = false;
-  let fault: { incompatible?: boolean; listingFails?: boolean; promptTimesOut?: boolean } = {};
+  let fault: HerdrFault = {};
   const run = (args: string[]): unknown => {
     if (args[0] === "status") {
       if (fault.incompatible && !down) return { status: "running", running: true, version: "0.1.0", compatible: false, endpoint_compatible: false, socket: "/fake/herdr.sock" };
@@ -112,6 +115,7 @@ export function fakeHerdr(
     }
     if (down) throw new HerdrUnavailable("server_not_running", "no herdr server is running at /fake/herdr.sock; run `herdr` to start or attach it");
     calls.push(args);
+    if (fault.paneListFailures && args[0] === "pane" && args[1] === "list") { fault.paneListFailures--; throw new HerdrUnavailable("timeout", "the herdr command herdr did not answer in time"); }
     if (fault.listingFails && args[1] === "list") throw new HerdrUnavailable("timeout", "the herdr command herdr did not answer in time");
     if (fault.promptTimesOut && args[0] === "agent" && args[1] === "prompt") { prompts.push({ target: args[2] ?? "", text: args[3] ?? "" }); throw new HerdrUnavailable("timeout", "the herdr command herdr did not answer in time"); }
     const [group, command, target, value] = args;

@@ -18,7 +18,8 @@ export interface WakeStore {
   keep(wake: { readonly id: string; readonly topic: string; readonly type: string }, at: string, error: string): Promise<void>;
   /** A retry that failed again: one more attempt, the same messages. */
   failedAgain(topic: string, error: string): Promise<void>;
-  remove(topic: string): Promise<void>;
+  /** Removes the row only if its newest message is no newer than `upToId`: a row a newer message has updated stays. */
+  remove(topic: string, upToId: string): Promise<void>;
   /** Oldest first. */
   list(): Promise<PendingWake[]>;
 }

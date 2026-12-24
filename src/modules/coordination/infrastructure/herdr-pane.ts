@@ -54,7 +54,11 @@ export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
     for (const pane of response.panes) {
       if (!record(pane) || typeof pane.pane_id !== "string") { problems.push("Skipped a Herdr pane record that cannot be read"); continue; }
       const parsed = typeof pane.label === "string" ? parseLabel(pane.label) : undefined;
-      if (parsed === undefined) continue;
+      if (parsed === undefined) {
+        // `mandem[` begins only a consumer's label, so a label that starts so and does not parse names no valid consumer.
+        if (typeof pane.label === "string" && pane.label.startsWith("mandem[")) blank.push(`Skipped Herdr pane ${pane.pane_id}: its label ${JSON.stringify(pane.label)} names no valid consumer`);
+        continue;
+      }
       if (parsed.session.trim() === "") { blank.push(`Skipped Herdr pane ${pane.pane_id}: its ${parsed.consumer === undefined ? "mandem:" : labelPrefix(parsed.consumer)} label is blank`); continue; }
       if (parsed.consumer !== options.consumer) { foreignPanes.push({ paneId: pane.pane_id, label: pane.label as string, ...(parsed.consumer === undefined ? {} : { consumer: parsed.consumer }) }); continue; }
       (owned[parsed.session] ??= []).push(pane.pane_id);
@@ -96,7 +100,7 @@ export function createHerdrPaneIo(options: HerdrOptions): PaneQueueIo & {
           if (!record(agent) || typeof agent.pane_id !== "string" || typeof agent.agent_status !== "string") throw new Error("not an agent record");
           const other = foreignOf.get(agent.pane_id);
           if (other) {
-            foreign.push({ paneId: agent.pane_id, ...(other.consumer === undefined ? {} : { consumer: other.consumer }), ...(typeof agent.name === "string" ? { name: agent.name } : {}) });
+            foreign.push({ paneId: agent.pane_id, label: other.label, ...(other.consumer === undefined ? {} : { consumer: other.consumer }), ...(typeof agent.name === "string" ? { name: agent.name } : {}) });
             continue;
           }
           // An agent takes the label of its own pane even when another pane shares the label, so a registered pane is judged by its pane.

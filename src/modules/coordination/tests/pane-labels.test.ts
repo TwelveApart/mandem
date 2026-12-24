@@ -56,9 +56,20 @@ describe("label owners", () => {
     const fake = fakeHerdr([{ paneId: "w2:p1", kind: "codex", status: "idle", name: "eng", label: "mandem[alpha]:eng" }, { paneId: "w1:p1", kind: "codex", status: "idle", name: "mine", label: "mandem:mine" }]);
     const unnamed = await createHerdrPaneIo({ run: fake.run }).readServer();
     expect(unnamed.agents.map((agent) => agent.paneId)).toEqual(["w1:p1"]);
-    expect(unnamed.foreign).toEqual([{ paneId: "w2:p1", consumer: "alpha", name: "eng" }]);
+    expect(unnamed.foreign).toEqual([{ paneId: "w2:p1", label: "mandem[alpha]:eng", consumer: "alpha", name: "eng" }]);
     const alpha = await createHerdrPaneIo({ run: fake.run, consumer: "alpha" }).readServer();
     expect(alpha.agents.map((agent) => agent.paneId)).toEqual(["w2:p1"]);
-    expect(alpha.foreign).toEqual([{ paneId: "w1:p1", name: "mine" }]);
+    expect(alpha.foreign).toEqual([{ paneId: "w1:p1", label: "mandem:mine", name: "mine" }]);
+  });
+
+  it("a pane whose label starts like a consumer's but names no valid consumer is ignored and reported", async () => {
+    const fake = fakeHerdr([], [{ paneId: "w3:p1", label: "mandem[Bad Name]:x" }, { paneId: "w3:p2", label: "unrelated" }]);
+    const reports: string[] = [];
+    const server = await createHerdrPaneIo({ run: fake.run, onProblems: (report) => reports.push(...report.panes) }).readServer();
+    expect(server.owned).toEqual({});
+    expect(server.foreignPanes).toEqual([]);
+    expect(reports.join(" ")).toContain("w3:p1");
+    expect(reports.join(" ")).not.toContain("w3:p2");
+    expect(server.unreadable).toEqual([]);
   });
 });
