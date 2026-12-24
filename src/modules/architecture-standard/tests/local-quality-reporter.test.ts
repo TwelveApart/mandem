@@ -42,7 +42,7 @@ describe("local repository quality",()=>{
     expect(f.commands).toContainEqual(["git","rev-parse","HEAD"]);
     expect(f.commands).toContainEqual(["git","issue","fsck"]);
     const posted=f.commands.find(row=>row[0]==="gh" && row[1]==="api")!;
-    expect(posted).toContain(`repos/BrandonJF/mandem/statuses/${sha}`);
+    expect(posted).toContain(`repos/TwelveApart/mandem/statuses/${sha}`);
     expect(posted).toContain("context=repository-quality");
     expect(posted).toContain("state=success");
     expect(readFileSync(result.logFile,"utf8")).toContain("bun run check");

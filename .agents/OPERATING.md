@@ -202,7 +202,11 @@ refuses, and the message says what to do next. GitHub also refuses the merge unt
 GitHub also refuses any merge, from the web page or a plain `gh pr merge`, of a head that has no `independent-review`
 `success` status: the rule no longer depends on which command merges. Every pull request then needs a review status,
 including a small fix of the operator's own, a head that changes (for example after `main` moves) needs a new one, and
-a reviewer outage blocks `main`.
+a reviewer outage blocks `main`. The ruleset has no bypass actor and GitHub waits for the status without a time limit.
+When no reviewer session is available, the operator reviews the exact head and records the review with `review:record`
+under their own name, as a reviewer who did not write the change. Changing the ruleset by hand in GitHub's settings is
+the last resort, and only the operator does it; `bun run repository-ruleset:check` shows when it is restored. Nobody
+else posts the status directly.
 
 The comment records who reviewed, and the status does not. The merge command reads only the status,
 so it cannot check who reviewed.

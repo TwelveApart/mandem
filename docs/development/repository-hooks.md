@@ -18,7 +18,11 @@ worktree's setting with `bun run hooks:check`. Installation does not change glob
 
 GitHub runs the `repository-quality` check for pull requests and for pushes to `main` and `staging`.
 Repository administrators can verify the required `main` protection with
-`bun run repository-ruleset:check`. They can create or update that protection with
+`bun run repository-ruleset:check`. When the ruleset differs, the check exits 1 and prints each path that differs, with
+what GitHub has and what the script wants. After a change to the required checks merges, it fails until the operator
+applies the ruleset, and the one difference it lists is the new check, for example
+`rules[1].parameters.required_status_checks[1]: GitHub has nothing, wanted {"context":"independent-review"}`. Any
+other path in the list is a real difference, such as a rule loosened by hand. They can create or update that protection with
 `bun run repository-ruleset:apply`; the command requires an authenticated GitHub CLI session with
 repository administration permission and an exact `apply-ruleset` approval recorded in the native
 issue. The command validates the plan, ruleset, implementation commit, clean tracked worktree, and

@@ -3,7 +3,11 @@ import { reviewContext } from "../src/modules/architecture-standard/domain/indep
 import { assertRulesetApproval } from "./check-approval";
 
 const apiVersion = "X-GitHub-Api-Version: 2026-03-10";
-const repository = "repos/BrandonJF/mandem";
+/**
+ * The repository's current name. GitHub answers a request to the old name, `BrandonJF/mandem`, with a redirect. A read
+ * follows it, but a write whose body comes from standard input may not, so every call uses the current name.
+ */
+const repository = "repos/TwelveApart/mandem";
 
 export const repositoryRuleset = {
   name: "mandem-repository-quality",
@@ -78,7 +82,32 @@ function parseRulesetStream(output: string): readonly RemoteRuleset[] {
   return lines.length === 0 ? [] : parseRulesets(`[${lines.join(",")}]`);
 }
 
-function conforms(value: RemoteRuleset): boolean {
+function shown(value: unknown): string {
+  if (value === undefined) return "nothing";
+  const text = JSON.stringify(value);
+  return text.length > 100 ? `${text.slice(0, 97)}...` : text;
+}
+
+/** Lists each path at which the value differs from the wanted one, with what GitHub has and what is wanted. */
+function compare(path: string, found: unknown, wanted: unknown): readonly string[] {
+  if (stableJson(found) === stableJson(wanted)) return [];
+  const isList = Array.isArray(found) && Array.isArray(wanted);
+  const isObject = typeof found === "object" && found !== null && typeof wanted === "object" && wanted !== null && !Array.isArray(found) && !Array.isArray(wanted);
+  if (isList) {
+    const length = Math.max(found.length, wanted.length);
+    return Array.from({ length }, (_, index) => compare(`${path}[${index}]`, found[index], wanted[index])).flat();
+  }
+  if (isObject) {
+    const foundEntries = found as Record<string, unknown>;
+    const wantedEntries = wanted as Record<string, unknown>;
+    const names = [...new Set([...Object.keys(foundEntries), ...Object.keys(wantedEntries)])].sort();
+    return names.flatMap((name) => compare(path === "" ? name : `${path}.${name}`, foundEntries[name], wantedEntries[name]));
+  }
+  return [`  ${path}: GitHub has ${shown(found)}, wanted ${shown(wanted)}`];
+}
+
+/** The paths at which the ruleset on GitHub differs from `repositoryRuleset`, empty when it conforms. */
+function differences(value: RemoteRuleset): readonly string[] {
   const definition = {
     name: value.name,
     target: value.target,
@@ -87,7 +116,11 @@ function conforms(value: RemoteRuleset): boolean {
     conditions: value.conditions,
     rules: normalizeRules(value.rules),
   };
-  return stableJson(definition) === stableJson(repositoryRuleset);
+  return compare("", definition, repositoryRuleset);
+}
+
+function differenceMessage(lead: string, paths: readonly string[]): string {
+  return `${lead}:\n${paths.join("\n")}`;
 }
 
 /**
@@ -159,15 +192,18 @@ export async function configureRepositoryRuleset(
   const discovered = matches[0];
   const existing = discovered ? await read(gh, discovered.id) : undefined;
   if (mode === "check") {
-    if (!existing || !conforms(existing)) throw new RulesetError(1, "GitHub ruleset differs from mandem-repository-quality");
+    if (!existing) throw new RulesetError(1, "GitHub has no mandem-repository-quality ruleset. Apply it with bun run repository-ruleset:apply.");
+    const paths = differences(existing);
+    if (paths.length > 0) throw new RulesetError(1, differenceMessage("GitHub ruleset differs from mandem-repository-quality", paths));
     return { id: existing.id, changed: false };
   }
-  if (existing && conforms(existing)) return { id: existing.id, changed: false };
+  if (existing && differences(existing).length === 0) return { id: existing.id, changed: false };
   const target = existing ? `${repository}/rulesets/${existing.id}` : `${repository}/rulesets`;
   const result = await gh.run(["api", "--method", existing ? "PUT" : "POST", target, "-H", apiVersion, "--input", "-"], JSON.stringify(repositoryRuleset));
   if (result.exitCode !== 0) throw new RulesetError(2, `GitHub ruleset apply failed: ${message(result.output)}`);
   const applied = await read(gh, existing?.id ?? parseRulesets(`[${result.output}]`)[0]?.id ?? 0);
-  if (!conforms(applied)) throw new RulesetError(2, "GitHub ruleset read-back differs from mandem-repository-quality");
+  const left = differences(applied);
+  if (left.length > 0) throw new RulesetError(2, differenceMessage("GitHub ruleset read-back differs from mandem-repository-quality", left));
   return { id: applied.id, changed: true };
 }
 

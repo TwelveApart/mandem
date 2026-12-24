@@ -77,12 +77,12 @@ describe("configure repository ruleset", () => {
     await expect(configureRepositoryRuleset("apply", fixture.gh, async () => {})).resolves.toEqual({ id: 23, changed: true });
     expect(fixture.calls).toEqual([
       { arguments_: ["auth", "status"] },
-      { arguments_: ["api", "repos/BrandonJF/mandem/rulesets", "--paginate", "--jq", ".[] | @json", "-H", "X-GitHub-Api-Version: 2026-03-10"] },
+      { arguments_: ["api", "repos/TwelveApart/mandem/rulesets", "--paginate", "--jq", ".[] | @json", "-H", "X-GitHub-Api-Version: 2026-03-10"] },
       {
-        arguments_: ["api", "--method", "POST", "repos/BrandonJF/mandem/rulesets", "-H", "X-GitHub-Api-Version: 2026-03-10", "--input", "-"],
+        arguments_: ["api", "--method", "POST", "repos/TwelveApart/mandem/rulesets", "-H", "X-GitHub-Api-Version: 2026-03-10", "--input", "-"],
         input: JSON.stringify(repositoryRuleset),
       },
-      { arguments_: ["api", "repos/BrandonJF/mandem/rulesets/23", "-H", "X-GitHub-Api-Version: 2026-03-10"] },
+      { arguments_: ["api", "repos/TwelveApart/mandem/rulesets/23", "-H", "X-GitHub-Api-Version: 2026-03-10"] },
     ]);
   });
 
@@ -98,7 +98,7 @@ describe("configure repository ruleset", () => {
     ]);
     await expect(configureRepositoryRuleset("apply", updating.gh, async () => {})).resolves.toEqual({ id: 7, changed: true });
     expect(updating.calls[3]).toEqual({
-      arguments_: ["api", "--method", "PUT", "repos/BrandonJF/mandem/rulesets/7", "-H", "X-GitHub-Api-Version: 2026-03-10", "--input", "-"],
+      arguments_: ["api", "--method", "PUT", "repos/TwelveApart/mandem/rulesets/7", "-H", "X-GitHub-Api-Version: 2026-03-10", "--input", "-"],
       input: JSON.stringify(repositoryRuleset),
     });
 
@@ -116,10 +116,53 @@ describe("configure repository ruleset", () => {
     expect(checks && "parameters" in checks ? checks.parameters.required_status_checks : undefined).toEqual([{ context: "repository-quality" }, { context: "independent-review" }]);
   });
 
-  it("calls the live ruleset, which requires only repository-quality, a difference, so an apply would update it", async () => {
+  /** The read-back with one change made to the rule of one type. */
+  function changedRule(type: string, change: (parameters: Record<string, unknown>) => Record<string, unknown>): Record<string, unknown> {
     const live = githubReadback(7);
-    const liveRules = (live.rules as { type: string; parameters?: Record<string, unknown> }[]).map((rule) => (rule.type === "required_status_checks" ? { ...rule, parameters: { ...rule.parameters, required_status_checks: [{ context: "repository-quality" }] } } : rule));
-    await expect(configureRepositoryRuleset("check", checkWith({ ...live, rules: liveRules }).gh, async () => {})).rejects.toMatchObject({ exitCode: 1 });
+    const rules = (live.rules as { type: string; parameters?: Record<string, unknown> }[]).map((rule) => (rule.type === type ? { ...rule, parameters: change(rule.parameters ?? {}) } : rule));
+    return { ...live, rules };
+  }
+  const failureOf = async (readback: Record<string, unknown>): Promise<string> =>
+    configureRepositoryRuleset("check", checkWith(readback).gh, async () => {}).then(() => "", (error: unknown) => (error instanceof Error ? error.message : ""));
+
+  it("calls the live ruleset, which requires only repository-quality, a difference, and names the missing check", async () => {
+    const live = changedRule("required_status_checks", (parameters) => ({ ...parameters, required_status_checks: [{ context: "repository-quality" }] }));
+    await expect(configureRepositoryRuleset("check", checkWith(live).gh, async () => {})).rejects.toMatchObject({ exitCode: 1 });
+    const message = await failureOf(live);
+    expect(message).toContain("rules[1].parameters.required_status_checks[1]");
+    expect(message).toContain("independent-review");
+    expect(message).toMatch(/GitHub has nothing/u);
+  });
+
+  it("names each path that differs, with what GitHub has and what is wanted, so a loosened rule is not hidden by the expected gap", async () => {
+    const both = changedRule("required_status_checks", (parameters) => ({ ...parameters, required_status_checks: [{ context: "repository-quality" }], strict_required_status_checks_policy: false }));
+    const message = await failureOf(both);
+    expect(message).toContain("rules[1].parameters.strict_required_status_checks_policy: GitHub has false, wanted true");
+    expect(message).toContain("rules[1].parameters.required_status_checks[1]");
+    const enforcement = await failureOf({ ...githubReadback(7), enforcement: "disabled" });
+    expect(enforcement).toContain('enforcement: GitHub has "disabled", wanted "active"');
+    const removed = await failureOf({ ...githubReadback(7), rules: (githubReadback(7).rules as unknown[]).slice(0, 2) });
+    expect(removed).toContain("rules[2]");
+    expect(removed).toContain("rules[3]");
+    const bypass = await failureOf({ ...githubReadback(7), bypass_actors: [{ actor_id: 1, actor_type: "Team", bypass_mode: "always" }] });
+    expect(bypass).toContain("bypass_actors[0]");
+  });
+
+  it("says the ruleset is missing when GitHub has none, and names the paths after an apply whose read-back differs", async () => {
+    const none = client([loggedIn, { exitCode: 0, output: "" }]);
+    await expect(configureRepositoryRuleset("check", none.gh, async () => {})).rejects.toThrow(/no mandem-repository-quality ruleset/u);
+    const drifting = changedRule("required_status_checks", (parameters) => ({ ...parameters, strict_required_status_checks_policy: false }));
+    const applying = client([loggedIn, { exitCode: 0, output: "" }, { exitCode: 0, output: JSON.stringify(drifting) }, { exitCode: 0, output: JSON.stringify(drifting) }]);
+    await expect(configureRepositoryRuleset("apply", applying.gh, async () => {})).rejects.toThrow(/read-back differs.*strict_required_status_checks_policy: GitHub has false, wanted true/su);
+  });
+
+  it("writes to the repository's current name, never the old one that GitHub answers with a redirect", async () => {
+    const created = githubReadback(23);
+    const applying = client([loggedIn, { exitCode: 0, output: "" }, { exitCode: 0, output: JSON.stringify(created) }, { exitCode: 0, output: JSON.stringify(created) }]);
+    await configureRepositoryRuleset("apply", applying.gh, async () => {});
+    const paths = applying.calls.flatMap((call) => call.arguments_.filter((argument) => argument.startsWith("repos/")));
+    expect(paths.length).toBeGreaterThan(0);
+    expect(paths.every((path) => path.startsWith("repos/TwelveApart/mandem/"))).toBe(true);
   });
 
   it("accepts the fields GitHub adds with their default values (#67), and a read-back after apply that carries them", async () => {
