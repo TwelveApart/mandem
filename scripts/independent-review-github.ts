@@ -78,3 +78,30 @@ export async function readStatuses(gh: GhClient, repository: string, head: strin
     throw error;
   }
 }
+
+/** Reads the body of a review comment, and refuses a comment that belongs to another pull request. */
+export async function readReviewComment(gh: GhClient, repository: string, pullRequest: number, commentId: number): Promise<string> {
+  const result = await gh.run(["api", `repos/${repository}/issues/comments/${commentId}`, "-H", apiVersionHeader]);
+  if (result.exitCode !== 0) throw new ReviewCommandError(`could not read the review comment ${commentId}: ${failure(result)}. Nothing was changed. Try again.`, 2);
+  const comment = parseJson(result.output, "the review comment");
+  const body = typeof comment === "object" && comment !== null && "body" in comment ? comment.body : undefined;
+  const issueUrl = typeof comment === "object" && comment !== null && "issue_url" in comment ? comment.issue_url : undefined;
+  if (typeof body !== "string" || typeof issueUrl !== "string") throw new ReviewCommandError("GitHub returned a review comment with no text or no pull request. Nothing was changed. Try again.", 2);
+  if (!issueUrl.endsWith(`/issues/${pullRequest}`)) {
+    throw new ReviewCommandError(`the review comment ${commentId} belongs to another pull request (${issueUrl}), not pull request ${pullRequest}. Record the review again with bun run review:record.`, 1);
+  }
+  return body;
+}
+
+/** Checks that an issue exists in the repository and is an issue, not a pull request. */
+export async function assertIssue(gh: GhClient, repository: string, issue: number): Promise<void> {
+  const result = await gh.run(["api", `repos/${repository}/issues/${issue}`, "-H", apiVersionHeader]);
+  if (result.exitCode !== 0) {
+    if (/\b404\b|Not Found/u.test(failure(result))) throw new ReviewCommandError(`issue ${issue} does not exist in ${repository}. File the issue, then give its link.`, 1);
+    throw new ReviewCommandError(`could not read issue ${issue}: ${failure(result)}. Nothing was changed. Try again.`, 2);
+  }
+  const parsed = parseJson(result.output, `issue ${issue}`);
+  if (typeof parsed === "object" && parsed !== null && "pull_request" in parsed) {
+    throw new ReviewCommandError(`${issue} is a pull request, not an issue. File an issue for the finding and give its link.`, 1);
+  }
+}

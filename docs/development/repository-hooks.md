@@ -32,12 +32,15 @@ count as a difference the fields that GitHub adds to the pull-request rule when 
 any other value of them, and any other added field, as a difference.
 
 A pull request merges after a fresh session that did not write it reviews its exact head and finds
-nothing that must be fixed. Record that verdict with `bun run review:record`, which posts the review
+nothing that must be fixed. Record that review with `bun run review:record`, which reads the report in
+the shared skill's form, derives the verdict from its findings and posts the review
 text as a pull request comment and an `independent-review` commit status on the head. Then run `bun
-run pr:merge:reviewed -- --repository TwelveApart/mandem --pull-request <number> --head <full-sha>`. The
+run pr:merge:reviewed -- --repository TwelveApart/mandem --pull-request <number> --head <full-sha>
+[--finding-issue <n>=<issue link> ...]`. The
 command refuses unless the pull request is open, targets `main` and is at that head, and the newest
 `independent-review` status on the head is `success`. It then asks GitHub to merge only if the head
 still matches. GitHub also requires `repository-quality` to pass, and, once the operator has applied the ruleset
 in `scripts/configure-repository-ruleset.ts`, an `independent-review` status that is `success` on the head, for
-every way of merging. The operator does not approve
-individual merges. `.agents/OPERATING.md` has the full rule.
+every way of merging. The operator does not approve individual merges. The merge also reads the recorded report
+back, and needs one `--finding-issue` for each finding that does not block.
+`.agents/OPERATING.md` has the full rule.
