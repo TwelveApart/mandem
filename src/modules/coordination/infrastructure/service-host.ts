@@ -2,12 +2,12 @@
 import { Database } from "bun:sqlite";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { userInfo } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { promisify } from "node:util";
-import type { HealthAnswer, LaunchSummary, PathKind, ServiceHost } from "../application/ports/service-host";
+import type { HealthAnswer, LaunchesAnswer, PathKind, ServiceHost } from "../application/ports/service-host";
 import { systemctlArgs } from "../domain/service-layout";
 import { describeLaunchConfig } from "./launch-config";
 
@@ -44,19 +44,28 @@ export function createServiceHost(options: ServiceHostOptions): ServiceHost {
   const answer = async (port: number, path: string): Promise<Response | undefined> => {
     try { return await fetchImpl(`http://127.0.0.1:${port}${path}`, { signal: AbortSignal.timeout(3000) }); } catch { return undefined; }
   };
+  /** Only a refused connection says that nothing listens; a timeout or any other failure says that something may. */
+  const refused = (error: unknown): boolean => {
+    const detail = error as { code?: unknown; cause?: { code?: unknown } };
+    return [detail.code, detail.cause?.code].some((code) => code === "ConnectionRefused" || code === "ECONNREFUSED");
+  };
   return {
     platform: options.platform ?? process.platform,
     env: options.env,
     pathKind(path): PathKind {
-      try { const stat = lstatSync(path); return stat.isSymbolicLink() ? "link" : stat.isDirectory() ? "folder" : "file"; } catch { return "none"; }
+      try { return statSync(path).isDirectory() ? "folder" : "file"; } catch { return "none"; }
     },
+    isLink(path) { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } },
+    modeOf(path) { try { return statSync(path).mode & 0o7777; } catch { return undefined; } },
     readText(path) { try { return readFileSync(path, "utf8"); } catch { return undefined; } },
     readLink(path) { try { return readlinkSync(path); } catch { return undefined; } },
     realPath: (path) => realpathSync(path),
     listFolder(path) { try { return readdirSync(path); } catch { return []; } },
     sha256: (path) => createHash("sha256").update(readFileSync(path)).digest("hex"),
     isExecutable(path) { try { accessSync(path, constants.X_OK); return true; } catch { return false; } },
-    makeFolder(path, mode) { mkdirSync(path, { recursive: true, mode }); chmodSync(path, mode); },
+    // One folder: its parents are steps of their own, so a plan names every folder that is created.
+    sha256OfText: (text) => createHash("sha256").update(text).digest("hex"),
+    makeFolder(path, mode) { mkdirSync(path, { mode }); chmodSync(path, mode); },
     copyFile(from, to, mode) { place(to, mode, (temporary) => copyFileSync(from, temporary)); },
     writeFile(path, text, mode) { place(path, mode, (temporary) => writeFileSync(temporary, text)); },
     moveLink(link, target) {
@@ -107,15 +116,17 @@ export function createServiceHost(options: ServiceHostOptions): ServiceHost {
       try { const body: unknown = await response.json(); return typeof body === "object" && body !== null && !Array.isArray(body) ? { status: response.status, body: body as Record<string, unknown> } : undefined; }
       catch { return undefined; }
     },
-    async launches(port): Promise<readonly LaunchSummary[] | undefined> {
-      const response = await answer(port, "/launches");
-      if (!response) return undefined;
-      if (!response.ok) return [];
-      try {
-        const rows: unknown = await response.json();
-        return Array.isArray(rows) ? rows.filter((row): row is Record<string, unknown> => typeof row === "object" && row !== null)
-          .map((row) => ({ session: String(row.session), stream: String(row.stream), state: String(row.state), deadlineAt: String(row.deadlineAt) })) : [];
-      } catch { return []; }
+    async launches(port): Promise<LaunchesAnswer> {
+      let response: Response;
+      try { response = await fetchImpl(`http://127.0.0.1:${port}/launches`, { signal: AbortSignal.timeout(3000) }); }
+      catch (error) { return refused(error) ? { kind: "refused" } : { kind: "unreadable", reason: error instanceof Error && error.name === "TimeoutError" ? "no answer within 3 seconds" : String(error instanceof Error ? error.message : error) }; }
+      let body: unknown;
+      try { body = await response.json(); } catch { return { kind: "unreadable", reason: `HTTP ${response.status} with an answer that is not JSON` }; }
+      // A service without a launch configuration answers 503 "launch store not configured": it can have no launch starting.
+      if (response.status === 503 && typeof body === "object" && body !== null && (body as { error?: unknown }).error === "launch store not configured") return { kind: "rows", rows: [] };
+      if (!response.ok || !Array.isArray(body)) return { kind: "unreadable", reason: `HTTP ${response.status}` };
+      return { kind: "rows", rows: body.filter((row): row is Record<string, unknown> => typeof row === "object" && row !== null)
+        .map((row) => ({ session: String(row.session), stream: String(row.stream), state: String(row.state), deadlineAt: String(row.deadlineAt) })) };
     },
     async backupDatabase(database, to) {
       const target = to.replace(/'/gu, "''");

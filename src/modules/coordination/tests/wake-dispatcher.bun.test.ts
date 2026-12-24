@@ -248,6 +248,28 @@ test("once a prompt has gone out, a failed database write is logged and is not k
   expect(g.db.query<{ messages: number }, []>("SELECT messages FROM session_wakes").all()).toEqual([{ messages: 1 }]); // no kept wake for message 2
 });
 
+test("a kept wake that cannot be cleared after its prompt is cleared later without a second prompt", async () => {
+  const f = setup();
+  f.herdr.setDown(true);
+  await f.post(f.dispatcher, message("1"));
+  f.herdr.setDown(false);
+  f.state.removeFails = true;
+  f.state.afterWake = async () => { f.state.afterWake = undefined; void f.dispatcher.retryPending(); }; // a second pass is asked for during the first
+  await f.dispatcher.retryPending();
+  await f.dispatcher.retryPending(); // and a later reconnect
+  expect(f.herdr.prompts).toHaveLength(1); // prompted once, though the row could not be cleared
+  f.state.removeFails = false;
+  await f.dispatcher.retryPending(); // the database works again: the row is cleared, still without a prompt
+  expect(f.herdr.prompts).toHaveLength(1);
+  expect(f.db.query<{ messages: number }, []>("SELECT messages FROM session_wakes").all()).toEqual([]);
+  // A message that arrives after that prompt is a new wake and is prompted for.
+  f.herdr.setDown(true);
+  await f.post(f.dispatcher, message("2"));
+  f.herdr.setDown(false);
+  await f.dispatcher.retryPending();
+  expect(f.herdr.prompts).toHaveLength(2);
+});
+
 test("a wake kept while a retry pass is running is retried by one more pass, not left for the next reconnect", async () => {
   const f = setup({ registered: { eng: { paneId: "w1:p1" }, qa: { paneId: "w2:p1" } }, agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }, { paneId: "w2:p1", kind: "codex", status: "idle", name: "qa" }] });
   f.herdr.setDown(true);

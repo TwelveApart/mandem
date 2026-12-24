@@ -1,5 +1,5 @@
 /** @fileoverview The steps of a service plan. The lines that print a step and the code that runs it are made together, so they cannot differ. */
-import { commandLine, systemctlArgs, type SystemdIntent } from "../domain/service-layout";
+import { commandLine, dirname, systemctlArgs, type SystemdIntent } from "../domain/service-layout";
 import type { ServiceHost } from "./ports/service-host";
 
 export interface Step {
@@ -13,9 +13,32 @@ export interface Step {
 const octal = (mode: number): string => `0${mode.toString(8)}`;
 const nothing = async (): Promise<void> => undefined;
 
+/**
+ * A folder that exists is never changed, whatever its mode: it may be a link into a folder the operator keeps elsewhere.
+ * A private folder that exists with a looser mode is said so in the plan, and left alone.
+ */
 export function folderStep(host: ServiceHost, path: string, mode: number): Step {
   const inPlace = host.pathKind(path) === "folder";
-  return { inPlace, lines: [inPlace ? `folder already in place: ${path}` : `create folder ${path} (mode ${octal(mode)})`], run: async () => { if (!inPlace) host.makeFolder(path, mode); } };
+  const actual = host.modeOf(path);
+  const loose = inPlace && (mode & 0o077) === 0 && actual !== undefined && (actual & 0o077) !== 0
+    ? ` (its mode is ${octal(actual & 0o777)}, looser than ${octal(mode)}; Mandem does not change a folder that exists, so run \`chmod ${(mode & 0o777).toString(8)} ${path}\` yourself)` : "";
+  return { inPlace, lines: [inPlace ? `folder already in place: ${path}${loose}` : `create folder ${path} (mode ${octal(mode)})`], run: async () => { if (!inPlace) host.makeFolder(path, mode); } };
+}
+
+/**
+ * One step for the folder and for each missing parent above it, so the plan names every folder that is created. Folders
+ * already in `planned` (an earlier chain creates them) are not listed twice.
+ */
+export function folderSteps(host: ServiceHost, path: string, mode: number, planned: Set<string> = new Set()): Step[] {
+  const missing: string[] = [];
+  for (let at = path; host.pathKind(at) === "none" && !host.isLink(at); at = dirname(at)) {
+    missing.unshift(at);
+    if (dirname(at) === at) break;
+  }
+  if (missing.length === 0) return [folderStep(host, path, mode)];
+  const fresh = missing.filter((folder) => !planned.has(folder));
+  for (const folder of fresh) planned.add(folder);
+  return fresh.map((folder) => folderStep(host, folder, mode));
 }
 
 export function copyStep(host: ServiceHost, from: string, to: string, mode: number): Step {
@@ -44,7 +67,7 @@ export function systemdStep(host: ServiceHost, intent: SystemdIntent, inPlace = 
 }
 
 export function removeStep(host: ServiceHost, path: string, what: string): Step {
-  const inPlace = host.pathKind(path) === "none";
+  const inPlace = host.pathKind(path) === "none" && !host.isLink(path);
   return { inPlace, lines: [inPlace ? `already gone: ${path}` : `delete ${what} ${path}`], run: async () => { if (!inPlace) host.removeFile(path); } };
 }
 

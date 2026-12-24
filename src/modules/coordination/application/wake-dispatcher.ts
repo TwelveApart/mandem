@@ -57,6 +57,12 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
   let possiblyDelivered = 0;
   let retryNext = false;
   let rerun = false;
+  /** The newest message of a session that needs no prompt (it was prompted, or read) whose row the database could not clear. */
+  const settled = new Map<string, string>();
+  async function clear(topic: string, id: string): Promise<void> {
+    try { await store.remove(topic, id); settled.delete(topic); }
+    catch (error) { settled.set(topic, id); problem(`Could not clear the wake for ${topic}`, error); }
+  }
   const problem = (text: string, error: unknown) => options.onProblem?.(`${text}: ${error instanceof Error ? error.message : String(error)}`);
   /** Wakes whoever `wakeRoute` says, or nobody. Throws a reason when the wake failed, PossiblyDelivered when the prompt timed out. */
   async function deliver(topic: string, id: string, urgent: boolean, waiting: number): Promise<boolean> {
@@ -82,12 +88,13 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
       if (options.stopped?.()) return;
       const session = wake.topic.slice(prefix.length);
       try {
-        if (await messages.unacknowledgedSince(wake.topic, wake.firstId, session) === 0) { await store.remove(wake.topic, wake.lastId); continue; }
+        // A prompt already went out for this very message and only the clearing failed: clear again, never prompt again.
+        if (settled.get(wake.topic) === wake.lastId || await messages.unacknowledgedSince(wake.topic, wake.firstId, session) === 0) { await clear(wake.topic, wake.lastId); continue; }
         await deliver(wake.topic, wake.lastId, wake.urgent, wake.messages);
       } catch (error) {
         if (error instanceof PossiblyDelivered) {
           noteDelivered(wake.topic, wake.lastId, error);
-          try { await store.remove(wake.topic, wake.lastId); } catch (storeError) { problem(`Could not clear the wake for ${wake.topic}`, storeError); }
+          await clear(wake.topic, wake.lastId);
           continue;
         }
         const text = error instanceof Error ? error.message : String(error);
@@ -95,8 +102,9 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
         try { await store.failedAgain(wake.topic, text); } catch (storeError) { problem(`Could not record the failed wake for ${wake.topic}`, storeError); }
         continue;
       }
-      // The prompt went out. A database that cannot clear the row now is a problem to log, never a failed wake: a failure would prompt again.
-      try { await store.remove(wake.topic, wake.lastId); } catch (storeError) { problem(`Could not clear the wake for ${wake.topic}`, storeError); }
+      // The prompt went out. A database that cannot clear the row now is a problem to log, never a failed wake, and the row
+      // is remembered as settled so the next pass clears it without prompting again.
+      await clear(wake.topic, wake.lastId);
     }
   }
   /** One pass, then another while a live wake failed as unavailable after the pass read its list, or a pass was asked for meanwhile. */
@@ -123,7 +131,7 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
         catch (storeError) { problem(`Could not keep the wake for message ${message.id}`, storeError); }
         return;
       }
-      if (sent) try { await store.remove(message.topic, message.id); } catch (storeError) { problem(`Could not clear the wake for ${message.topic}`, storeError); }
+      if (sent) await clear(message.topic, message.id);
     },
     needsRetry: () => retryNext,
     retryPending() {

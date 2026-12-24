@@ -25,16 +25,24 @@ export interface ServiceLayout {
   readonly backups: string;
   readonly configFolder: string;
   readonly launchFile: string;
+  /** Written before an update changes anything and removed when it has succeeded or the return has completed. */
+  readonly updateRecord: string;
   readonly journalCommand: string;
+}
+
+/** A value from the environment, where an empty one counts as not set. */
+function setting(env: ServiceEnvironment, name: string): string | undefined {
+  const value = env[name];
+  return value === undefined || value === "" ? undefined : value;
 }
 
 export function serviceLayout(env: ServiceEnvironment, name: string): ServiceLayout {
   consumerName(name);
-  const home = env.HOME;
+  const home = setting(env, "HOME");
   if (!home) throw new Error("HOME is not set, so Mandem cannot tell where to install");
-  const data = env.XDG_DATA_HOME ?? join(home, ".local", "share");
-  const state = env.XDG_STATE_HOME ?? join(home, ".local", "state");
-  const config = env.XDG_CONFIG_HOME ?? join(home, ".config");
+  const data = setting(env, "XDG_DATA_HOME") ?? join(home, ".local", "share");
+  const state = setting(env, "XDG_STATE_HOME") ?? join(home, ".local", "state");
+  const config = setting(env, "XDG_CONFIG_HOME") ?? join(home, ".config");
   const stateFolder = join(state, "mandem", "consumers", name);
   const unitName = `mandem-${name}.service`;
   return {
@@ -42,7 +50,7 @@ export function serviceLayout(env: ServiceEnvironment, name: string): ServiceLay
     versions: join(data, "mandem", "versions"), current: join(data, "mandem", "consumers", name, "current"),
     stateFolder, database: join(stateFolder, "coordination.sqlite"), backups: join(stateFolder, "backups"),
     configFolder: join(config, "mandem", "consumers", name), launchFile: join(config, "mandem", "consumers", name, "launch.json"),
-    journalCommand: `journalctl --user -u ${unitName}`,
+    updateRecord: join(stateFolder, "update.json"), journalCommand: `journalctl --user -u ${unitName}`,
   };
 }
 
@@ -55,10 +63,15 @@ export function servicePort(value: string | undefined): number {
   return port;
 }
 
-/** The folder name of a built version: what `mandem-server --version` says, then the start of the server binary's SHA-256. */
-export function versionFolderName(version: string, serverSha256: string): string {
+/** The text of `SHA256SUMS`: one line per binary, so it names every file the version folder holds. */
+export function sumsText(sha: Readonly<Record<"mandem-server" | "mandem", string>>): string {
+  return (["mandem-server", "mandem"] as const).map((file) => `${sha[file]}  ${file}\n`).join("");
+}
+
+/** The folder name of a built version: what `mandem-server --version` says, then the start of the SHA-256 of `SHA256SUMS`, which covers both binaries. */
+export function versionFolderName(version: string, sumsSha256: string): string {
   if (!/^[0-9A-Za-z][0-9A-Za-z.+_-]*$/u.test(version)) throw new Error(`The version ${JSON.stringify(version)} cannot name a folder`);
-  return `${version}-${serverSha256.slice(0, 12)}`;
+  return `${version}-${sumsSha256.slice(0, 12)}`;
 }
 
 /** systemd's own quoting: plain words stay plain, anything else is double-quoted with `\`, `"`, `%` and `$` made literal. */
@@ -93,12 +106,14 @@ export interface ServiceWords {
   readonly current: string;
   /** `no-herdr` writes `--no-herdr`; otherwise the absolute command and an optional socket. */
   readonly herdr: "none" | { readonly command: string; readonly socket?: string };
+  /** Absolute, so the installer and the service cannot work out different databases from different environments. */
+  readonly database: string;
   readonly launchFile?: string;
 }
 
 /** The whole command of the unit: an absolute path through this consumer's `current`. */
 export function execStartWords(input: ServiceWords): string[] {
-  const words = [join(input.current, "mandem-server"), "serve", "--consumer", input.name, "--port", String(input.port)];
+  const words = [join(input.current, "mandem-server"), "serve", "--consumer", input.name, "--port", String(input.port), "--db", input.database];
   if (input.herdr === "none") words.push("--no-herdr");
   else { words.push("--herdr-command", input.herdr.command); if (input.herdr.socket) words.push("--herdr-socket", input.herdr.socket); }
   if (input.launchFile) words.push("--launch-config", input.launchFile);
@@ -171,4 +186,46 @@ export function versionFromOutput(output: string): string {
   const version = output.trim().split(/\s+/u).at(-1);
   if (!version || !/^\d/u.test(version)) throw new Error(`mandem-server --version printed ${JSON.stringify(output.trim())}, which holds no version`);
   return version;
+}
+
+/** What an update writes before it changes anything, so a rerun knows how to finish it or go back. */
+export interface UpdateRecord {
+  readonly startedAt: string;
+  readonly port: number;
+  readonly previous: { readonly target: string; readonly sha256?: string };
+  readonly next: { readonly target: string; readonly sha256: string };
+  /** When the update replaces the launch file: where it is, and its text before, which goes back with the version. */
+  readonly launchFile: { readonly replaced: boolean; readonly path?: string; readonly previousText?: string };
+  readonly backup?: string;
+  readonly schemaBefore?: string;
+}
+
+export function updateRecordText(record: UpdateRecord): string {
+  return `${JSON.stringify({ version: 1, ...record }, null, 2)}\n`;
+}
+
+export function parseUpdateRecord(text: string, where: string): UpdateRecord {
+  const bad = (): never => { throw new Error(`${where} is not a record written by \`mandem service update\`; read it, then delete it by hand if no update is in progress`); };
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { return bad(); }
+  const object = (input: unknown): Record<string, unknown> => (typeof input === "object" && input !== null && !Array.isArray(input) ? input as Record<string, unknown> : bad());
+  const string = (input: unknown): string => (typeof input === "string" && input !== "" ? input : bad());
+  const optional = (input: unknown): string | undefined => (input === undefined ? undefined : string(input));
+  const root = object(value);
+  if (root.version !== 1 || typeof root.port !== "number") bad();
+  const previous = object(root.previous);
+  const next = object(root.next);
+  const launch = object(root.launchFile);
+  const previousSha = optional(previous.sha256);
+  const previousText = typeof launch.previousText === "string" ? launch.previousText : undefined;
+  const launchPath = optional(launch.path);
+  const backup = optional(root.backup);
+  const schemaBefore = optional(root.schemaBefore);
+  return {
+    startedAt: string(root.startedAt), port: root.port as number,
+    previous: { target: string(previous.target), ...(previousSha ? { sha256: previousSha } : {}) },
+    next: { target: string(next.target), sha256: string(next.sha256) },
+    launchFile: { replaced: launch.replaced === true, ...(launchPath ? { path: launchPath } : {}), ...(previousText === undefined ? {} : { previousText }) },
+    ...(backup ? { backup } : {}), ...(schemaBefore ? { schemaBefore } : {}),
+  };
 }

@@ -1,7 +1,8 @@
 /** @fileoverview `mandem service` against a temporary home, a fake systemctl and a scripted service: plans write nothing, --apply does exactly the plan. */
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseServiceArgs } from "../infrastructure/service-command";
 import { runServiceCommand, type ServiceRequest } from "../application/service-installer";
@@ -56,7 +57,7 @@ test("--apply writes the files, with the right modes, and runs daemon-reload and
   expect(mode(p.launch)).toBe("600");
   expect(mode(p.state)).toBe("700");
   const unit = readFileSync(p.unit, "utf8");
-  expect(unit).toContain(`ExecStart=${p.current}/mandem-server serve --consumer alpha --port 8201 --herdr-command ${m.herdr()} --launch-config ${p.launch}`);
+  expect(unit).toContain(`ExecStart=${p.current}/mandem-server serve --consumer alpha --port 8201 --db ${join(p.state, "coordination.sqlite")} --herdr-command ${m.herdr()} --launch-config ${p.launch}`);
   expect(unit).toContain("RestartSec=5");
   expect(unit).toContain("Restart=on-failure");
   expect(unit).toContain("WantedBy=default.target");
@@ -225,13 +226,13 @@ test("an update plan names the backup, the folders, the link that moves, the res
   expect(code).toBe(0);
   expect(m.tree()).toEqual(before);
   expect(m.systemctlCalls()).toEqual(calls);
-  for (const expected of ["back up the database with VACUUM INTO", "backups/coordination-2026-12-24T10-11-12-345Z-0.1.0-", "move link", "run: systemctl --user restart mandem-alpha.service", "wait up to", "move " + paths(m).current + " back", "launches: the service does not answer"]) expect(text, expected).toContain(expected);
+  for (const expected of ["back up the database with VACUUM INTO", "backups/coordination-2026-12-24T10-11-12-345Z-0.1.0-", "move link", "run: systemctl --user restart mandem-alpha.service", "wait up to", "move " + paths(m).current + " back", "launches: 0 starting, 0 uncertain", "write " + join(paths(m).state, "update.json"), "ask again whether a launch is starting"]) expect(text, expected).toContain(expected);
 });
 
 test("a Herdr that is away counts as ready: the update stays and warns", async () => {
   const m = setup();
   await installed(m);
-  m.health.answer = () => ({ status: 503, body: { ok: false, herdr: "disconnected", herdrReason: "no herdr server is running" } });
+  m.health.answer = ({ sha256 }) => ({ status: 503, body: { ok: false, herdr: "disconnected", herdrReason: "no herdr server is running", build: m.health.build(sha256) } });
   const { code, text } = await run(m, updateArgs(m));
   expect(code, text).toBe(0);
   expect(text).toContain("Herdr is away (no herdr server is running)");
@@ -242,10 +243,11 @@ test("an update whose new version never answers puts the previous version back, 
   const m = setup();
   const { old, db } = await installed(m);
   const p = paths(m);
-  m.health.answer = (current) => (current?.includes("0.2.0-") ? undefined : { status: 200, body: { ok: true } });
-  const { code, text } = await run(m, updateArgs(m));
+  const { code, text } = await run(m, updateArgs(m, { from: m.dist("0.2.0", "", { broken: true }) })); // the new build exits at once
   expect(code).toBe(1);
   expect(readlinkSync(p.current)).toBe(old);
+  expect(existsSync(join(p.state, "update.json")), "the record is deleted once the return has completed").toBe(false);
+  expect(m.running()).toBe(createHash("sha256").update(readFileSync(join(old, "mandem-server"))).digest("hex"));
   expect(m.systemctlCalls().filter((call) => call.includes("restart"))).toHaveLength(2);
   expect(m.isActive()).toBe(true);
   const backup = readdirSync(join(p.state, "backups"))[0]!;
@@ -262,14 +264,13 @@ test("an update whose new version never answers puts the previous version back, 
 test("when the new version changed the database schema, the failure message says the previous version may not read it", async () => {
   const m = setup();
   const { db } = await installed(m);
-  m.health.answer = (current) => (current?.includes("0.2.0-") ? undefined : { status: 200, body: { ok: true } });
   let restarts = 0;
   const base = m.host();
   const overrides = { runSystemd: async (intent: Parameters<typeof base.runSystemd>[0]) => {
     await base.runSystemd(intent);
     if (intent.kind === "restart" && ++restarts === 1) { const live = new Database(db); live.exec("ALTER TABLE notes ADD COLUMN extra TEXT"); live.close(); } // the new version migrated, then never answered
   } };
-  const { code, text } = await run(m, updateArgs(m), overrides);
+  const { code, text } = await run(m, updateArgs(m, { from: m.dist("0.2.0", "", { broken: true }) }), overrides);
   expect(code).toBe(1);
   expect(text).toContain("The database schema changed while the new version ran");
 });
@@ -280,6 +281,7 @@ test("when the previous version does not come back either, the failure says so a
   m.health.answer = () => undefined;
   const { code, text } = await run(m, updateArgs(m));
   expect(code).toBe(1);
+  expect(existsSync(join(paths(m).state, "update.json")), "the record stays so a rerun can try again").toBe(true);
   expect(text).toContain("did not come back either");
   expect(m.systemctlCalls().at(-1)).toBe("--user stop mandem-alpha.service");
   expect(m.isActive()).toBe(false);
@@ -365,10 +367,10 @@ test("status reads and writes nothing, works with the service down, and shows th
   const m = setup();
   await installed(m);
   const before = m.tree();
-  m.health.answer = () => ({ status: 503, body: { ok: false, herdr: "disconnected", herdrReason: "no herdr server is running", herdrSince: "2026-12-24T10:00:00.000Z", pendingWakes: 2, possiblyDeliveredWakes: 1, launches: { starting: 0, uncertain: 1, earliestRelease: "2026-12-24T12:00:00.000Z" } } });
+  m.health.answer = ({ sha256 }) => ({ status: 503, body: { ok: false, build: m.health.build(sha256), herdr: "disconnected", herdrReason: "no herdr server is running", herdrSince: "2026-12-24T10:00:00.000Z", pendingWakes: 2, possiblyDeliveredWakes: 1, launches: { starting: 0, uncertain: 1, earliestRelease: "2026-12-24T12:00:00.000Z" } } });
   const up = await run(m, { action: "status" });
   expect(up.code).toBe(0);
-  for (const expected of ["service mandem-alpha.service: active", "version: 0.1.0-", "HTTP 503, ok false", "herdr: disconnected (no herdr server is running)", "2 waiting for a reconnect, 1 possibly delivered", "1 uncertain, the first can be released after 2026-12-24T12:00:00.000Z", "linger: linger is on", "logs: journalctl --user -u mandem-alpha.service"]) expect(up.text, expected).toContain(expected);
+  for (const expected of ["service mandem-alpha.service: active", "linked version: 0.1.0-", "(the linked version)", "HTTP 503, ok false", "herdr: disconnected (no herdr server is running)", "2 waiting for a reconnect, 1 possibly delivered", "1 uncertain, the first can be released after 2026-12-24T12:00:00.000Z", "linger: linger is on", "logs: journalctl --user -u mandem-alpha.service"]) expect(up.text, expected).toContain(expected);
   m.health.answer = () => undefined;
   const down = await run(m, { action: "status" });
   expect(down.code).toBe(0);
@@ -418,25 +420,28 @@ test("mandem service flags: an action and a consumer are required, and an unknow
 });
 
 test("against a real service: health and launches are read from the running process, and an update waits for it", async () => {
-  const { startCoordinationServer } = await import("../api/composition");
+  const { startCoordinationServer, runningBuild } = await import("../api/composition");
   const { fakeHerdr } = await import("./fakes/herdr");
   const m = setup();
+  const executable = join(m.root, "fake-server-binary");
+  writeFileSync(executable, "the bytes of the running executable");
   const herdr = fakeHerdr([]);
   const server = startCoordinationServer({
     databasePath: join(m.root, "live.sqlite"), port: 0, herdr: { run: herdr.run, runAsync: herdr.runAsync, probeIntervalMs: 40 },
     launchPolicy: { async prepare() { throw new Error("not used"); } },
+    build: runningBuild("mandem-server 9.9.9", executable),
   });
   try {
     const port = Number(new URL(server.url).port);
     const real = (await import("../infrastructure/service-host")).createServiceHost({ env: m.env });
-    expect(await real.launches(port)).toEqual([]);
-    expect(await real.health(port)).toMatchObject({ status: 200, body: { ok: true, herdr: "connected" } });
+    expect(await real.launches(port)).toEqual({ kind: "rows", rows: [] });
+    expect(await real.health(port)).toMatchObject({ status: 200, body: { ok: true, herdr: "connected", build: { version: "mandem-server 9.9.9", sha256: sha(executable) } } });
     herdr.setDown(true);
     for (let tries = 0; tries < 100 && (await real.health(port))?.status !== 503; tries++) await Bun.sleep(20);
     expect(await real.health(port)).toMatchObject({ status: 503, body: { ok: false, herdr: "disconnected" } });
     const dead = await real.health(1); // nothing listens: no answer, never a throw
     expect(dead).toBeUndefined();
-    expect(await real.launches(1)).toBeUndefined();
+    expect(await real.launches(1)).toEqual({ kind: "refused" });
   } finally { await server.stop(); }
 });
 
@@ -459,6 +464,329 @@ test("the real host backs up a database that a running process still has open, a
   copy.close();
 });
 
+// ---- review of #82: what runs, interrupted updates, folders, guards ------------------------------------------------
+
+const never = <T>(): Promise<T> => new Promise<T>(() => undefined); // the process was killed here: it never goes on
+const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+const serverSha = (folder: string) => sha(join(folder, "mandem-server"));
+const record = (m: Machine) => join(paths(m).state, "update.json");
+
+/** Starts an update that is killed at `where`, and returns once it got there. */
+async function killedUpdate(m: Machine, where: "restart" | "wait" | "before-record-removed" | "return-restart", args: Partial<ServiceRequest> & Pick<ServiceRequest, "action">): Promise<void> {
+  const base = m.host();
+  let restarts = 0;
+  let reached = false;
+  const die = <T>(): Promise<T> => { reached = true; return never<T>(); };
+  const overrides: Record<string, unknown> = {};
+  if (where === "restart") overrides.runSystemd = (intent: Parameters<typeof base.runSystemd>[0]) => (intent.kind === "restart" ? die<void>() : base.runSystemd(intent));
+  if (where === "return-restart") overrides.runSystemd = (intent: Parameters<typeof base.runSystemd>[0]) => (intent.kind === "restart" && ++restarts === 2 ? die<void>() : base.runSystemd(intent));
+  if (where === "wait") overrides.sleep = () => die<void>(); // the broken new build makes the wait sleep, which is where the kill lands
+  if (where === "before-record-removed") overrides.removeFile = (path: string) => { if (path === record(m)) throw new Error("killed"); base.removeFile(path); };
+  const done = run(m, args, overrides);
+  if (where === "before-record-removed") { await done; return; }
+  for (let waited = 0; waited < 400 && !reached; waited++) await Bun.sleep(5);
+  expect(reached, "the update got to the point where it was killed").toBe(true);
+}
+
+test("an update killed while the unit restarts leaves a record; a rerun, even with the same --from, undoes it instead of saying nothing to update", async () => {
+  const m = setup();
+  const { old } = await installed(m);
+  const p = paths(m);
+  const next = m.dist("0.2.0");
+  await killedUpdate(m, "restart", { action: "update", from: next, apply: true });
+  expect(readlinkSync(p.current)).toContain("0.2.0-"); // the link moved ...
+  expect(m.running()).toBe(serverSha(old)); // ... but the old build still runs
+  expect(existsSync(record(m))).toBe(true);
+  const status = await run(m, { action: "status" });
+  expect(status.text).toContain("UPDATE NOT FINISHED");
+  expect(status.text).toContain("(NOT the linked version)");
+  const plan = await run(m, { action: "update", from: next });
+  expect(plan.text).toContain("did not finish");
+  expect(readlinkSync(p.current)).toContain("0.2.0-"); // a plan changes nothing
+  const rerun = await run(m, { action: "update", from: next, apply: true });
+  expect(rerun.code, rerun.text).toBe(1);
+  expect(rerun.text).not.toContain("Nothing to update");
+  expect(readlinkSync(p.current)).toBe(old);
+  expect(m.running()).toBe(serverSha(old));
+  expect(existsSync(record(m))).toBe(false);
+  expect(rerun.text).toContain("has been undone");
+  m.tick(60_000);
+  const retry = await run(m, { action: "update", from: next, apply: true });
+  expect(retry.code, retry.text).toBe(0);
+  expect(m.running()).toBe(serverSha(readlinkSync(p.current)));
+});
+
+test("an update killed after the new version runs and answers, before the record is deleted, is finished by the rerun", async () => {
+  const m = setup();
+  await installed(m);
+  const p = paths(m);
+  await killedUpdate(m, "before-record-removed", updateArgs(m));
+  expect(existsSync(record(m))).toBe(true);
+  const status = await run(m, { action: "status" });
+  expect(status.text).toContain("UPDATE NOT FINISHED");
+  const rerun = await run(m, { action: "update", apply: true });
+  expect(rerun.code, rerun.text).toBe(0);
+  expect(rerun.text).toContain("The update has finished");
+  expect(readlinkSync(p.current)).toContain("0.2.0-");
+  expect(m.running()).toBe(serverSha(readlinkSync(p.current)));
+  expect(existsSync(record(m))).toBe(false);
+});
+
+test("an update killed while it waits for a new version that never answers: the rerun puts the previous version back, launch file included", async () => {
+  const m = setup();
+  const { old } = await installed(m);
+  const p = paths(m);
+  const launchBefore = readFileSync(p.launch, "utf8");
+  await killedUpdate(m, "wait", updateArgs(m, { from: m.dist("0.2.0", "", { broken: true }), launchConfig: m.launchFile("reviewer") }));
+  expect(readFileSync(p.launch, "utf8")).toContain("reviewer"); // the new launch file is in place, next to the link move
+  expect(m.running()).toBeUndefined(); // the new build died
+  const rerun = await run(m, { action: "update", apply: true });
+  expect(rerun.code, rerun.text).toBe(1);
+  expect(readlinkSync(p.current)).toBe(old);
+  expect(readFileSync(p.launch, "utf8")).toBe(launchBefore);
+  expect(m.running()).toBe(serverSha(old));
+  expect(existsSync(record(m))).toBe(false);
+  expect(rerun.text).toContain("with the launch file it had before");
+  expect(rerun.text).toContain("The database backup taken before the update is");
+});
+
+test("an update killed while it puts the previous version back is settled by the rerun", async () => {
+  const m = setup();
+  const { old } = await installed(m);
+  await killedUpdate(m, "return-restart", updateArgs(m, { from: m.dist("0.2.0", "", { broken: true }) }));
+  expect(readlinkSync(paths(m).current)).toBe(old); // the link went back; the restart of the old build was killed
+  expect(existsSync(record(m))).toBe(true);
+  const rerun = await run(m, { action: "update", apply: true });
+  expect(rerun.code, rerun.text).toBe(1);
+  expect(m.running()).toBe(serverSha(old));
+  expect(existsSync(record(m))).toBe(false);
+});
+
+test("a rerun does not restart a service that already runs the previous version with the previous launch file", async () => {
+  const m = setup();
+  const { old } = await installed(m);
+  const base = m.host();
+  // Killed after the record was written, before anything else: the backup step hangs.
+  let reached = false;
+  void run(m, updateArgs(m), { backupDatabase: () => { reached = true; return never<void>(); } });
+  for (let waited = 0; waited < 400 && !reached; waited++) await Bun.sleep(5);
+  expect(reached).toBe(true);
+  expect(readlinkSync(paths(m).current)).toBe(old);
+  const restartsBefore = m.systemctlCalls().filter((call) => call.includes("restart")).length;
+  const rerun = await run(m, { action: "update", apply: true });
+  expect(rerun.code, rerun.text).toBe(1);
+  expect(m.systemctlCalls().filter((call) => call.includes("restart")).length).toBe(restartsBefore);
+  expect(existsSync(record(m))).toBe(false);
+  expect(base.platform).toBe(process.platform);
+});
+
+test("install and remove refuse while an update did not finish, and remove --force also deletes the record", async () => {
+  const m = setup();
+  await installed(m);
+  await killedUpdate(m, "restart", { action: "update", from: m.dist("0.2.0"), apply: true });
+  const install = await run(m, installArgs(m));
+  expect(install.code).toBe(1);
+  expect(install.text).toContain("did not finish");
+  const remove = await run(m, { action: "remove", apply: true });
+  expect(remove.code).toBe(1);
+  expect(existsSync(paths(m).unit)).toBe(true);
+  expect((await run(m, { action: "remove", apply: true, force: true })).code).toBe(0);
+  expect(existsSync(record(m))).toBe(false);
+});
+
+test("install after a failed health wait does not say Nothing to change: it starts the service again and waits", async () => {
+  const m = setup();
+  const args = installArgs(m, { apply: true });
+  m.health.answer = () => undefined;
+  expect((await run(m, args)).code).toBe(1);
+  m.crash(); // nothing runs
+  m.health.answer = ({ sha256 }) => ({ status: 200, body: { ok: true, build: m.health.build(sha256) } });
+  const again = await run(m, args);
+  expect(again.text).not.toContain("Nothing to change");
+  expect(again.text).toContain("the service is not running as installed");
+  expect(again.code, again.text).toBe(0);
+  expect(m.running()).toBeDefined();
+});
+
+test("an install where the old process still runs another build is not settled either", async () => {
+  const m = setup();
+  const args = installArgs(m, { apply: true });
+  await run(m, args);
+  m.health.answer = () => ({ status: 200, body: { ok: true, build: m.health.build("0".repeat(64)) } }); // answers, but as another build
+  const again = await run(m, { ...args, apply: false });
+  expect(again.text).not.toContain("Nothing to change");
+  expect(again.text).toContain("it runs the build 000000000000");
+});
+
+test("a build where only the CLI changed gets its own folder and can be installed over the old one; a damaged folder that a link names is never advised to be deleted", async () => {
+  const m = setup();
+  const first = m.dist("0.1.0", "", { onlyCli: true });
+  const second = m.dist("0.1.0", "", { onlyCli: true });
+  expect(readFileSync(join(first, "mandem-server"), "utf8")).toBe(readFileSync(join(second, "mandem-server"), "utf8"));
+  expect(readFileSync(join(first, "mandem"), "utf8")).not.toBe(readFileSync(join(second, "mandem"), "utf8"));
+  await run(m, installArgs(m, { from: first, apply: true }));
+  const p = paths(m);
+  const old = readlinkSync(p.current);
+  const { code, text } = await run(m, { action: "update", from: second, apply: true });
+  expect(code, text).toBe(0);
+  expect(readlinkSync(p.current)).not.toBe(old);
+  expect(readdirSync(p.versions)).toHaveLength(2);
+  // A damaged copy in the folder that the link names: the advice is not to delete it.
+  const damaged = readlinkSync(p.current);
+  writeFileSync(join(damaged, "mandem"), "damaged");
+  const refused = await run(m, { action: "update", from: second, apply: true });
+  expect(refused.code).toBe(1);
+  expect(refused.text).toContain("do not delete it");
+  expect(refused.text).not.toContain("Remove that folder");
+});
+
+test("the unit names the database with --db, and update backs up the database that the unit names", async () => {
+  const m = setup();
+  const { db } = await installed(m);
+  const p = paths(m);
+  expect(readFileSync(p.unit, "utf8")).toContain(`--db ${db}`);
+  const moved = join(m.root, "moved", "coordination.sqlite");
+  mkdirSync(join(m.root, "moved"));
+  renameSync(db, moved);
+  writeFileSync(p.unit, readFileSync(p.unit, "utf8").replace(`--db ${db}`, `--db ${moved}`));
+  const { code, text } = await run(m, updateArgs(m));
+  expect(code, text).toBe(0);
+  expect(readdirSync(join(p.state, "backups"))).toHaveLength(1);
+  expect(text).toContain(`${moved} -> `);
+});
+
+test("a backup that fails leaves the launch file, the link and the record as they were, and says only what is true", async () => {
+  const m = setup();
+  await installed(m);
+  const p = paths(m);
+  const launchBefore = readFileSync(p.launch, "utf8");
+  const old = readlinkSync(p.current);
+  const { code, text } = await run(m, updateArgs(m, { launchConfig: m.launchFile("reviewer") }), { backupDatabase: async () => { throw new Error("No space left on device"); } });
+  expect(code).toBe(1);
+  expect(text).toContain("No space left on device");
+  expect(text).toContain("Nothing else was changed except the new version folder");
+  expect(readFileSync(p.launch, "utf8")).toBe(launchBefore);
+  expect(readlinkSync(p.current)).toBe(old);
+  expect(existsSync(record(m))).toBe(false);
+});
+
+test("the restart guard: a refused connection passes; a slow answer, an HTTP 500 and an unreadable list refuse unless --force", async () => {
+  const m = setup();
+  await installed(m);
+  m.launches.fail = "timeout";
+  const slow = await run(m, updateArgs(m));
+  expect(slow.code).toBe(1);
+  expect(slow.text).toContain("could not be read");
+  expect(slow.text).toContain("no answer within 3 seconds");
+  m.launches.fail = "500";
+  const broken = await run(m, updateArgs(m));
+  expect(broken.code).toBe(1);
+  expect(broken.text).toContain("HTTP 500");
+  expect(readlinkSync(paths(m).current)).toContain("0.1.0-");
+  m.launches.fail = undefined;
+  const forced = await run(m, updateArgs(m, { force: true, from: m.dist("0.3.0") }));
+  expect(forced.code, forced.text).toBe(0);
+  const refusedOk = await run(m, { action: "remove", apply: false });
+  m.launches.rows = undefined; // refused connection
+  expect((await run(m, updateArgs(m, { from: m.dist("0.4.0") }))).code).toBe(0);
+  expect(refusedOk.code).toBe(0);
+});
+
+test("the restart guard asks again just before current moves: a launch that starts during the copies and the backup stops the update", async () => {
+  const m = setup();
+  await installed(m);
+  const p = paths(m);
+  const old = readlinkSync(p.current);
+  const base = m.host();
+  let asked = 0;
+  const overrides = { launches: async (port: number) => (++asked === 1 ? base.launches(port) : { kind: "rows" as const, rows: [{ session: "late", stream: "issue:9", state: "starting", deadlineAt: "2026-12-24T11:00:00.000Z" }] }) };
+  const { code, text } = await run(m, updateArgs(m), overrides);
+  expect(asked).toBe(2);
+  expect(code).toBe(1);
+  expect(text).toContain("late on issue:9");
+  expect(text).toContain("Nothing was moved");
+  expect(readlinkSync(p.current)).toBe(old);
+  expect(m.systemctlCalls().filter((call) => call.includes("restart"))).toEqual([]);
+  expect(existsSync(record(m))).toBe(false);
+});
+
+test("a unit folder that is a symbolic link is a folder: its other units are read, and its mode is not changed", async () => {
+  const m = setup();
+  const p = paths(m);
+  const dotfiles = join(m.root, "dotfiles-systemd");
+  mkdirSync(dotfiles, { mode: 0o700 });
+  chmodSync(dotfiles, 0o700);
+  mkdirSync(join(p.unit, "..", ".."), { recursive: true });
+  symlinkSync(dotfiles, join(p.unit, ".."));
+  writeFileSync(join(dotfiles, "mandem-other.service"), `[Service]\nExecStart=/x/mandem-server serve --consumer other --port 8201 --no-herdr\n`);
+  const refused = await run(m, installArgs(m));
+  expect(refused.code).toBe(1);
+  expect(refused.text).toContain("Port 8201 is already named by mandem-other.service");
+  rmSync(join(dotfiles, "mandem-other.service"));
+  const plan = await run(m, installArgs(m));
+  expect(plan.text).toContain(`folder already in place: ${join(p.unit, "..")}`);
+  expect(plan.text).not.toContain(`create folder ${join(p.unit, "..")}`);
+  expect((await run(m, installArgs(m, { apply: true }))).code).toBe(0);
+  expect(mode(dotfiles)).toBe("700");
+});
+
+test("a herdr command that is a symbolic link to the program is accepted", async () => {
+  const m = setup();
+  const link = join(m.root, "herdr-link");
+  symlinkSync(m.herdr(), link);
+  const { code, text } = await run(m, installArgs(m, { herdrCommand: link, apply: true }));
+  expect(code, text).toBe(0);
+  expect(readFileSync(paths(m).unit, "utf8")).toContain(`--herdr-command ${link}`);
+});
+
+test("the plan names every folder that --apply creates, parents included, and a state folder that exists with a looser mode is reported and left alone", async () => {
+  const m = setup();
+  const p = paths(m);
+  mkdirSync(p.state, { recursive: true, mode: 0o755 });
+  chmodSync(p.state, 0o755);
+  const folders = () => m.tree().filter((path) => lstatSync(path).isDirectory());
+  const before = new Set(folders());
+  const args = installArgs(m);
+  const plan = await run(m, args);
+  expect(plan.text).toContain(`folder already in place: ${p.state} (its mode is 0755, looser than 0700`);
+  expect((await run(m, { ...args, apply: true })).code).toBe(0);
+  const created = folders().filter((path) => !before.has(path) && !path.startsWith(join(m.root, "control")));
+  const planned = [...plan.text.matchAll(/create folder (\S+) \(mode/gu)].map((match) => match[1]!);
+  expect(created.sort()).toEqual(planned.sort());
+  expect(planned).toContain(join(m.env.XDG_CONFIG_HOME!, "mandem"));
+  expect(mode(p.state)).toBe("755");
+});
+
+test("a wait ends by the clock: requests that each take seconds do not stretch it", async () => {
+  const m = setup();
+  await installed(m);
+  const base = m.host();
+  let calls = 0;
+  const slow = async () => { calls++; await base.sleep(3000); return undefined; }; // each health request takes 3 seconds and fails
+  const { code } = await run(m, updateArgs(m), { health: slow, wait: undefined });
+  expect(code).toBe(1);
+  const before = calls;
+  calls = 0;
+  const wait = { timeoutMs: 10_000, intervalMs: 10 };
+  const lines: string[] = [];
+  await runServiceCommand({ ...m.host(), health: slow }, { action: "install", consumer: "beta", apply: true, force: false, noLaunch: true, noHerdr: true, from: m.dist("0.1.0"), port: "8301", wait }, (line) => lines.push(line));
+  expect(calls).toBeLessThanOrEqual(6);
+  expect(before).toBeGreaterThan(0);
+});
+
+test("remove runs daemon-reload again when it failed the first time, after the unit file was already deleted", async () => {
+  const m = setup();
+  await installed(m);
+  m.failSystemctl("daemon-reload");
+  const first = await run(m, { action: "remove", apply: true });
+  expect(first.code).toBe(1);
+  expect(existsSync(paths(m).unit)).toBe(false);
+  m.failSystemctl(undefined);
+  const second = await run(m, { action: "remove", apply: true });
+  expect(second.code, second.text).toBe(0);
+  expect(m.systemctlCalls().filter((call) => call.includes("daemon-reload"))).toHaveLength(3); // install, the failed one, the repeat
+});
+
 test("the real command line prints a plan and exits 0, and status of a service that is not installed exits 1", async () => {
   const m = setup();
   const env = { ...process.env, ...m.env, PATH: `${m.bin}:${process.env.PATH}`, HERDR_BIN_PATH: m.herdr() };
@@ -476,4 +804,13 @@ test("the real command line prints a plan and exits 0, and status of a service t
   const bad = Bun.spawn([process.execPath, "src/cli/main.ts", "service", "bogus"], { env, stdout: "pipe", stderr: "pipe" });
   expect(await new Response(bad.stderr).text()).toContain("needs one of");
   expect(await bad.exited).toBe(1);
+});
+
+test("runningBuild hashes the executable it is given, and says nothing for a file it cannot read", async () => {
+  const m = setup();
+  const file = join(m.root, "binary");
+  writeFileSync(file, "abc");
+  const { runningBuild: build } = await import("../infrastructure/running-build");
+  expect(await build("v", file).sha256()).toBe(createHash("sha256").update("abc").digest("hex"));
+  expect(await build("v", join(m.root, "missing")).sha256()).toBeUndefined();
 });

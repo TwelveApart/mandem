@@ -311,6 +311,25 @@ Nothing was started, stopped or changed. The one real server was untouched.
      that prints a step runs it, so the plan cannot differ from what `--apply` does. The one thing the plan
      runs before `--apply` is `DIST/mandem-server --version`, which reads the operator's own build and changes
      nothing; the plan says so.
+   - **What runs is what the service says runs (review of #82).** `/health` reports `build`: `version` (what
+     `mandem-server --version` prints) and `sha256` (of the executable file the process runs, so the same
+     value as `sha256sum DIST/mandem-server` for the copy that was installed). `install`, `update` and `status`
+     compare that with the target and never trust the `current` link alone. "Already runs" and "Nothing to
+     change" need a match **and** good health; a link that names the new version while the old process still
+     runs, or while nothing answers, is an unfinished update, not a finished one. `status` prints the linked and
+     the running version side by side.
+   - **An update leaves a record while it is in progress.** `$XDG_STATE_HOME/mandem/consumers/NAME/update.json`
+     is written (one rename) before the update changes anything and removed when the update succeeds or the
+     return to the previous version has completed. It holds: the previous and the new link target, the SHA-256 of
+     each `mandem-server`, the text of the launch file that was installed before (or none), the backup path and
+     the start time. A rerun of `update` (no `--from` needed) finds it, says so, and settles it first: when the
+     new version is the one that runs, with good health, it removes the record and says the update finished;
+     otherwise it puts the previous version back (link, launch file, restart, wait for the previous version's
+     build) and removes the record, exits non-zero, and says to run `update` again to retry. `status` prints an
+     unfinished update. `install` refuses while one exists, and `remove` refuses unless `--force`, which also
+     deletes the record (a record left behind would block the next `install`). `--wait-seconds N` (1 to 600)
+     sets the health wait of `install` and `update`. The launch file named by
+     `--launch-config` is replaced next to the link move, after the backup, and goes back with the version.
    - **Paths.** All from `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME` (defaults under `$HOME`). Versions
      are shared: `$XDG_DATA_HOME/mandem/versions/<version>-<hash>/`. `current` is per consumer, so one consumer
      updates without the other: `$XDG_DATA_HOME/mandem/consumers/NAME/current`, and the unit's `ExecStart` goes
@@ -318,13 +337,15 @@ Nothing was started, stopped or changed. The one real server was untouched.
    - `install --from DIR --port N [--launch-config FILE | --no-launch] [--herdr-command PATH]
      [--herdr-socket PATH]`: copies `mandem` and `mandem-server` from a built `dist` folder to
      `$XDG_DATA_HOME/mandem/versions/<version>-<hash>/`, where `<version>` is what `mandem-server --version`
-     prints and `<hash>` is the first 12 hex digits of the SHA-256 of the `mandem-server` copy, with a
-     `SHA256SUMS` file. The same input gives the same folder, so a second `install` changes nothing. It links
+     prints and `<hash>` is the first 12 hex digits of the SHA-256 of the `SHA256SUMS` text, which names both
+     binaries, so a build where only `mandem` changed gets its own folder. `SHA256SUMS` is written there. The same input gives the same folder, so a second `install` changes nothing. It links
      `current` to the folder, writes `~/.config/systemd/user/mandem-NAME.service`, runs `systemctl --user
      daemon-reload` and `enable --now`. Mandem verifies no download: the folder is built locally.
    - The unit: `ExecStart` is the absolute path `.../current/mandem-server serve --consumer NAME --port N
-     --herdr-command PATH [--herdr-socket PATH] [--launch-config FILE]`; `Restart=on-failure`, `RestartSec=5`
-     (longer than the lock's one-second retry, so a refused claim never spins); `WantedBy=default.target`;
+     --db ABSOLUTE_DATABASE_PATH --herdr-command PATH [--herdr-socket PATH] [--launch-config FILE]`; `Restart=on-failure`, `RestartSec=5`
+     (longer than the lock's one-second retry, so a refused claim never spins); the database is named in the
+     unit with `--db`, so the installer and systemd's own environment cannot disagree about it, and `update`
+     reads it from the unit; an empty `XDG_*` value counts as unset; `WantedBy=default.target`;
      `UMask=0077`; logs go to the journal (`journalctl --user -u mandem-NAME`, printed by `install`). The
      Herdr command is found at install time from `--herdr-command`, then `HERDR_BIN_PATH`, then `PATH`, and
      written as an absolute path, because a unit's `PATH` does not hold it. When none is found, `install`
@@ -337,7 +358,7 @@ Nothing was started, stopped or changed. The one real server was untouched.
    - Boot without a login needs `loginctl enable-linger`. `install` and `status` read `Linger=` and print the
      command if it is `no`; they do not change it.
    - `update --from DIR`, in this order, each step printed in the plan:
-     1. Refuse while a launch is `starting`, unless `--force` (rule 8).
+     1. Refuse while a launch is `starting`, unless `--force` (rule 8). Asked again just before `current` moves.
      2. Take an SQLite backup with `VACUUM INTO`, which is safe while the service runs, to
         `$XDG_STATE_HOME/mandem/consumers/NAME/backups/coordination-<UTC time>-<old version>.sqlite`, and
         record a digest of the database's schema (`sqlite_master`). The `DATABASE.owner` file is never copied.
@@ -359,8 +380,15 @@ Nothing was started, stopped or changed. The one real server was untouched.
         on a database it can read, and the restore is only for undoing data changes. Restoring a backup
         loses what was written after it, and the message says so. If the old version does not come back
         either, it says that too and leaves the unit stopped.
+   - **Folders and links.** The plan names every folder it creates, parents included, each with its mode. A
+     folder that exists is never changed (a symbolic link to a folder counts as a folder); a private folder
+     (state, backups, config) that exists with a looser mode is reported in the plan and left as it is.
+     "Is this a link?" and "what is at this path?" are two questions with two functions.
+   - **Waits end by the clock.** "Waits up to 30 seconds" is a deadline: it counts the time each health request
+     takes, not only the sleeps.
    - `remove`: refuses while a launch is `starting` unless `--force`, then stops and disables the unit and
-     deletes the unit file and the `current` link. It keeps the database, backups, versions and config, and
+     deletes the unit file and the `current` link, and always runs `daemon-reload`, even when the unit file is
+     already gone, so a reload that failed the first time is done the second. It keeps the database, backups, versions and config, and
      prints where they are. Deleting data is the operator's own `rm`, and #63 may add a command for it.
    - `status`: prints whether the unit is active, the version `current` names, the health answer (`ok`,
      `herdr` state and reason, pending and possibly delivered wakes, launch counts and `earliestRelease`), the `Linger=` value, and the
@@ -386,7 +414,10 @@ Nothing was started, stopped or changed. The one real server was untouched.
      anything.
    - *The restart guard.* `update` and `remove` refuse while any launch is `starting`: the caller waiting on
      it would lose its answer, and the row would turn `uncertain`. The guard asks the running service
-     (`GET /launches`); when the service does not answer, no start can be running and the guard passes. They
+     (`GET /launches`). The guard passes only when the connection is refused (nothing runs) or the answer is
+     readable and nothing is `starting`. A timeout, an error status or an unreadable answer refuses unless
+     `--force`. It asks once at the start and again just before `current` moves, because the copies and the
+     backup take time. They
      print the rows and, with `--force`, go on. They also print `uncertain` launches and when each can be
      released. A restart never shortens the wait before a release: the stored deadline stays.
 9. **What #63 keeps, and what moved there.** Part 4 builds the generated unit, install from a built folder,
@@ -473,10 +504,14 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
     `starting` row; if there is one, wait, or have the operator decide on `--force`.
 12. Rehearse an update: build again, run `service update --consumer NAME --from dist` (plan), read it, then
     `--apply`. Expect a backup file in `$XDG_STATE_HOME/mandem/consumers/NAME/backups/`, a new folder in
-    `versions/`, `current` moved, and "now runs". Then rehearse the failure: update from a scratch `dist`
+    `versions/`, `current` moved, and "now runs"; `status` then shows the running build equal to the linked one.
+    Then rehearse the failure: update from a scratch `dist`
     folder whose `mandem-server --version` works and whose `serve` exits at once. Expect the old version back,
     a non-zero exit, and the message naming the backup and the restore commands. Never run the restore
-    commands unless the operator decides to.
+    commands unless the operator decides to. Then rehearse an interrupted update on the scratch consumer only:
+    start the update and close the terminal (or press Ctrl-C) after "move link" is printed; `status` must say
+    UPDATE NOT FINISHED; run `update` again and expect the update to be settled (finished, or undone), never
+    "Nothing to update".
 13. Rehearse a launch on a pane the coordinating session creates for the purpose, in a scratch worktree,
     never on a pane that holds a working agent: `mandem launch` with a harmless profile. Expect `confirmed`,
     the agent named like the session, and `mandem launches` showing the row. Then close the pane and run
@@ -516,6 +551,14 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
   that a failed live wake asks for can finish before the dispatcher knows the wake failed, so the "retry at the next
   good probe" waited for the periodic probe. The dispatcher now asks for a probe after it sets the flag. The other
   was a test that sampled health once while a freshly written script could fail one exec; it now waits.
+
+- 2026-12-24: the review of #82 found that the installer decided "already runs" from the `current` link, which
+  moves before the restart. The cause was one: no record of the state an update was replacing, and no way to ask the
+  service which binary runs. Fixed by `/health` `build` (the hash of the running executable) and `update.json`
+  (rule 7). The other findings (folder named from one binary, database path worked out twice, guard that passed on a
+  timeout, `lstat` used for two questions, unlisted parent folders, a wait counted in sleeps, a reload skipped on
+  rerun, a kept wake that could prompt again) are fixed in the same pull request, each with a test. The kill tests
+  run the real compiled binaries with a fake `systemctl` that starts them, and kill `update` at each step.
 
 ## Current result
 

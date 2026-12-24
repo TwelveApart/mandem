@@ -22,6 +22,7 @@ import { createStreamMonitor } from "../application/stream-monitor";
 import { createHerdrPaneIo } from "../infrastructure/herdr-pane";
 import { createLauncher } from "../application/launcher";
 import { createWakeDispatcher, type WakeDispatcher } from "../application/wake-dispatcher";
+import type { RunningBuild } from "../infrastructure/running-build";
 import { createHerdrCommand, createHerdrConnection, probeHerdr } from "../infrastructure/herdr-connection";
 import { consumerName } from "../domain/pane-labels";
 import type { Registration } from "../domain/launches";
@@ -68,6 +69,8 @@ export interface CoordinationServerOptions {
   launchPolicy?: LaunchPolicy;
   /** Herdr, off when `false` or absent. A service passes it, with no pane environment needed. */
   herdr?: false | HerdrServiceOptions;
+  /** Which build this process is. `/health` reports it, so an installer can tell which binary really runs. */
+  build?: RunningBuild;
 }
 
 /**
@@ -224,10 +227,11 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
             if (connection) await Promise.race([connection.settled, Bun.sleep(500)]);
             const link = connection?.current();
             const wakesWaiting = await wake.dispatcher?.pending();
+            const buildSha = await options.build?.sha256();
             const launchRows = launcher ? await launcher.list() : undefined;
             const uncertain = launchRows?.filter((row) => row.state === "uncertain") ?? [];
             const ok = link === undefined || link.state === "connected";
-            return Response.json({ ok, herdr: link ? link.state : "disabled", ...(link ? { herdrSince: link.since, ...(link.reason ? { herdrReason: link.reason } : {}) } : {}),
+            return Response.json({ ok, ...(options.build ? { build: { version: options.build.version, ...(buildSha ? { sha256: buildSha } : {}) } } : {}), herdr: link ? link.state : "disabled", ...(link ? { herdrSince: link.since, ...(link.reason ? { herdrReason: link.reason } : {}) } : {}),
               pendingWakes: wakesWaiting?.count ?? 0, possiblyDeliveredWakes: wakesWaiting?.possiblyDelivered ?? 0, ...(wakesWaiting?.oldest ? { oldestPendingWake: wakesWaiting.oldest } : {}),
               ...(launchRows ? { launches: { starting: launchRows.filter((row) => row.state === "starting").length, uncertain: uncertain.length,
                 ...(uncertain.length > 0 ? { earliestRelease: uncertain.map((row) => row.deadlineAt).sort()[0] } : {}) } } : {}), wakeFailures, ...(lastHerdrProblem ? { lastHerdrProblem: lastHerdrProblem.message, lastHerdrProblemAt: lastHerdrProblem.at } : {}), ...(slotDispatcher ? { slotFailures, ...(lastSlotError ? { lastSlotError } : {}) } : {}), ...(lastWakeError ? { lastWakeError } : {}) }, { status: ok ? 200 : 503 });
@@ -252,3 +256,6 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
     },
   };
 }
+
+export { runningBuild } from "../infrastructure/running-build";
+export type { RunningBuild } from "../infrastructure/running-build";

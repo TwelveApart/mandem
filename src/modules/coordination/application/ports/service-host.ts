@@ -1,7 +1,8 @@
 /** @fileoverview Everything the installer touches outside itself: files, systemd, the running service and the database. */
 import type { ServiceEnvironment, SystemdIntent } from "../../domain/service-layout";
 
-export type PathKind = "file" | "folder" | "link" | "none";
+/** What is at a path, following links. A link to a folder is a "folder"; a link that leads nowhere is "none". */
+export type PathKind = "file" | "folder" | "none";
 
 export interface LaunchSummary {
   readonly session: string;
@@ -9,6 +10,12 @@ export interface LaunchSummary {
   readonly state: string;
   readonly deadlineAt: string;
 }
+
+/** What the launch list said, and how the question ended: only a refused connection means that nothing runs. */
+export type LaunchesAnswer =
+  | { readonly kind: "refused" }
+  | { readonly kind: "rows"; readonly rows: readonly LaunchSummary[] }
+  | { readonly kind: "unreadable"; readonly reason: string };
 
 export interface HealthAnswer {
   readonly status: number;
@@ -19,12 +26,18 @@ export interface ServiceHost {
   readonly platform: string;
   readonly env: ServiceEnvironment;
   // Files.
+  /** What is at the path, following links. */
   pathKind(path: string): PathKind;
+  /** Whether the path itself is a symbolic link, even one that leads nowhere. */
+  isLink(path: string): boolean;
+  /** The permission bits of the path, following links, or undefined when there is none. */
+  modeOf(path: string): number | undefined;
   readText(path: string): string | undefined;
   readLink(path: string): string | undefined;
   realPath(path: string): string;
   listFolder(path: string): string[];
   sha256(path: string): string;
+  sha256OfText(text: string): string;
   isExecutable(path: string): boolean;
   makeFolder(path: string, mode: number): void;
   copyFile(from: string, to: string, mode: number): void;
@@ -44,8 +57,7 @@ export interface ServiceHost {
   isActive(unit: string): Promise<string>;
   // The service and its database.
   health(port: number): Promise<HealthAnswer | undefined>;
-  /** The launch rows, or undefined when the service does not answer. */
-  launches(port: number): Promise<readonly LaunchSummary[] | undefined>;
+  launches(port: number): Promise<LaunchesAnswer>;
   backupDatabase(database: string, to: string): Promise<void>;
   /** A digest of the database's table and index definitions, or undefined when there is no database. */
   schemaDigest(database: string): Promise<string | undefined>;

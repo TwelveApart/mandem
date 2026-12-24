@@ -10,7 +10,9 @@ const existingConsumerPort = 8991;
 
 /** `$XDG_STATE_HOME/mandem/consumers/NAME/coordination.sqlite`: one database per consumer. */
 export function consumerDatabasePath(name: string, env: Record<string, string | undefined> = process.env): string {
-  return join(env.XDG_STATE_HOME ?? join(env.HOME ?? homedir(), ".local", "state"), "mandem", "consumers", consumerName(name), "coordination.sqlite");
+  // An empty value counts as not set, so a variable that is set to nothing never makes a relative path.
+  const state = env.XDG_STATE_HOME || join(env.HOME || homedir(), ".local", "state");
+  return join(state, "mandem", "consumers", consumerName(name), "coordination.sqlite");
 }
 
 /**
