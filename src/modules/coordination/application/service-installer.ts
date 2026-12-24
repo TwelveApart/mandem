@@ -1,7 +1,7 @@
 /** @fileoverview `mandem service install | update | remove | status`: a printed plan first, and the same steps run with --apply. */
 import {
-  basename, commandLine, dirname, join, parseUpdateRecord, serviceLayout, servicePort, sumsText, unitFlags, unitText, updateRecordText, versionFolderName, versionFromOutput,
-  type ServiceLayout, type ServiceWords, type UpdateRecord,
+  basename, commandLine, dirname, join, parseUpdateRecord, serviceLayout, servicePort, stateFolders, sumsText, unitFlags, unitText, updateRecordText, versionFolderName, versionFromOutput,
+  type ServiceLayout, type ServiceWords, type StateFolders, type UnitFlags, type UpdateRecord,
 } from "../domain/service-layout";
 import type { HealthAnswer, ServiceHost } from "./ports/service-host";
 import { copyStep, folderSteps, linkStep, noteStep, removeStep, systemdStep, writeStep, type Step } from "./service-steps";
@@ -218,21 +218,69 @@ function lingerNote(linger: string, checks: string[]): void {
   else checks.push("linger is on, so the service starts at boot and survives a logout");
 }
 
-// ---- install -------------------------------------------------------------------------------------------------------
+// ---- what is installed, read once, the same way by every command --------------------------------------------------------
 
-function readRecord(host: ServiceHost, layout: ServiceLayout): UpdateRecord | undefined {
-  const text = host.readText(layout.updateRecord);
-  return text === undefined ? undefined : parseUpdateRecord(text, layout.updateRecord);
+/** The record of an update that did not finish, and whether the process that runs it still lives. */
+interface UpdateState {
+  readonly record?: UpdateRecord;
+  /** Why the record could not be read; the file is there. */
+  readonly unreadable?: string;
+  /** The process that wrote the record, when it still runs: that update is not unfinished, it is going on. */
+  readonly ownerRunning?: { readonly pid: number; readonly start: string };
 }
 
-const unfinishedUpdate = (layout: ServiceLayout): string => `An update of ${layout.name} was started and did not finish (${layout.updateRecord}). Run \`mandem service update --consumer ${layout.name}\` first: it finishes the update or puts the previous version back`;
+interface Found {
+  readonly unitText?: string;
+  readonly flags?: UnitFlags;
+  /** What `current` names, even a folder that is gone. */
+  readonly target?: string;
+  /** From the database the unit names, or the default one when there is no unit. */
+  readonly database: string;
+  readonly state: StateFolders;
+  readonly update?: UpdateState;
+}
+
+/** The one place that reads the unit, the link and the update record. Install, update, remove and status all ask it. */
+function readInstalled(host: ServiceHost, layout: ServiceLayout): Found {
+  const unitText = host.readText(layout.unitFile);
+  const flags = unitText === undefined ? undefined : unitFlags(unitText);
+  const database = flags?.database ?? layout.database;
+  const state = stateFolders(database);
+  const text = host.readText(state.record);
+  let update: UpdateState | undefined;
+  if (text !== undefined) {
+    try {
+      const record = parseUpdateRecord(text, state.record);
+      const alive = host.processStart(record.owner.pid) === record.owner.start && record.owner.pid !== host.pid;
+      update = { record, ...(alive ? { ownerRunning: record.owner } : {}) };
+    } catch (error) { update = { unreadable: error instanceof Error ? error.message : String(error) }; }
+  }
+  const target = host.readLink(layout.current);
+  return { ...(unitText === undefined ? {} : { unitText }), ...(flags ? { flags } : {}), ...(target === undefined ? {} : { target }), database, state, ...(update ? { update } : {}) };
+}
+
+const installedAnything = (found: Found): boolean => found.unitText !== undefined || found.target !== undefined;
+
+/** An update that is going on stops every other command that would change the same files. */
+function refuseWhileRunning(layout: ServiceLayout, found: Found): void {
+  const owner = found.update?.ownerRunning;
+  if (owner) refuse(`An update of ${layout.name} is still running (process ${owner.pid}, record ${found.state.record}). Wait for it to end; if it hangs, stop that process, then run this command again`);
+}
+
+const unfinishedUpdate = (layout: ServiceLayout, found: Found): string => installedAnything(found)
+  ? `An update of ${layout.name} was started and did not finish (${found.state.record}). Run \`mandem service update --consumer ${layout.name}\` first: it finishes the update or puts the previous version back`
+  : `A record of an update of ${layout.name} is left (${found.state.record}), but there is no unit and no link, so there is nothing to settle. Run \`mandem service remove --consumer ${layout.name} --apply\` to delete the record`;
+
+// ---- install -------------------------------------------------------------------------------------------------------
 
 async function install(host: ServiceHost, layout: ServiceLayout, request: ServiceRequest, out: Out): Promise<number> {
   const port = servicePort(request.port);
   if (request.launchConfig && request.noLaunch) refuse("--launch-config and --no-launch cannot be combined");
   if (!request.launchConfig && !request.noLaunch) refuse("Say whether this service starts agents: --launch-config FILE (it launches, and takes the database lock) or --no-launch (it never starts agents)");
   if (request.noHerdr && request.launchConfig) refuse("--no-herdr cannot be combined with --launch-config: a service that starts agents needs Herdr");
-  if (host.readText(layout.updateRecord) !== undefined) refuse(unfinishedUpdate(layout));
+  const found = readInstalled(host, layout);
+  if (found.update) { refuseWhileRunning(layout, found); refuse(unfinishedUpdate(layout, found)); }
+  const state = stateFolders(layout.database);
   const checks: string[] = [`consumer ${layout.name}, port ${port}, database ${layout.database}`];
   const dist = await readDist(host, request.from, layout, checks);
   if (request.launchConfig) {
@@ -268,8 +316,8 @@ async function install(host: ServiceHost, layout: ServiceLayout, request: Servic
     ...folderSteps(host, layout.unitFolder, publicFolder, planned),
     ...stagingSteps(host, layout, dist, planned),
     ...folderSteps(host, dirname(layout.current), publicFolder, planned),
-    ...folderSteps(host, layout.stateFolder, privateFolder, planned),
-    ...folderSteps(host, layout.backups, privateFolder, planned),
+    ...folderSteps(host, state.folder, privateFolder, planned),
+    ...folderSteps(host, state.backups, privateFolder, planned),
     ...(request.launchConfig ? [...folderSteps(host, layout.configFolder, privateFolder, planned), copyStep(host, request.launchConfig, layout.launchFile, 0o600)] : []),
     writeStep(host, layout.unitFile, text, unitMode),
     linkStep(host, layout.current, dist.folder),
@@ -278,8 +326,10 @@ async function install(host: ServiceHost, layout: ServiceLayout, request: Servic
   const seen = await observe(host, port);
   const active = (await host.isActive(layout.unitName)) === "active";
   const settled = !changed(files) && active && runs(seen, dist.sha["mandem-server"]);
-  if (!changed(files) && !settled) checks.push(`everything is in place, but the service is not running as installed (unit ${active ? "active" : "not active"}; ${describeRunning(seen)}): the commands below start it again`);
-  const steps = [...files, systemdStep(host, { kind: "daemon-reload" }, settled), systemdStep(host, { kind: "enable-now", unit: layout.unitName }, settled)];
+  // `enable --now` starts a unit that is not running and leaves one that runs alone, so an active unit is restarted.
+  if (!changed(files) && !settled) checks.push(`everything is in place, but the service is not running as installed (unit ${active ? "active" : "not active"}; ${describeRunning(seen)}): the commands below ${active ? "restart" : "start"} it`);
+  const steps = [...files, systemdStep(host, { kind: "daemon-reload" }, settled), systemdStep(host, { kind: "enable-now", unit: layout.unitName }, settled),
+    ...(active && !settled ? [systemdStep(host, { kind: "restart", unit: layout.unitName })] : [])];
   const wait = request.wait ?? defaultWait;
   const tail = [
     changed(steps) ? `Then it waits up to ${wait.timeoutMs / 1000} seconds for http://127.0.0.1:${port}/health to answer as the build ${dist.name}.` : "Nothing to change.",
@@ -298,15 +348,14 @@ async function install(host: ServiceHost, layout: ServiceLayout, request: Servic
 
 // ---- update --------------------------------------------------------------------------------------------------------
 
-interface InstalledUnit { readonly port: number; readonly database: string; readonly launchFile?: string }
+interface InstalledUnit { readonly port: number; readonly database: string; readonly state: StateFolders; readonly launchFile?: string }
 
-function installedUnit(host: ServiceHost, layout: ServiceLayout): InstalledUnit {
-  const text = host.readText(layout.unitFile);
-  if (text === undefined || host.readLink(layout.current) === undefined) refuse(`${layout.name} is not installed (${layout.unitFile} or ${layout.current} is missing). Run \`mandem service install\` first`);
-  const flags = unitFlags(text);
+function installedUnit(layout: ServiceLayout, found: Found): InstalledUnit {
+  if (found.unitText === undefined || found.target === undefined) refuse(`${layout.name} is not installed (${layout.unitFile} or ${layout.current} is missing). Run \`mandem service install\` first`);
+  const flags = found.flags;
   if (!flags || flags.port === undefined) refuse(`${layout.unitFile} has no --port in its ExecStart, so Mandem cannot tell where the service listens; it was not written by \`mandem service install\``);
   // The unit names its database; a unit without --db is read as the service reads it, from the consumer's name.
-  return { port: flags.port, database: flags.database ?? layout.database, ...(flags.launchFile ? { launchFile: flags.launchFile } : {}) };
+  return { port: flags.port, database: found.database, state: found.state, ...(flags.launchFile ? { launchFile: flags.launchFile } : {}) };
 }
 
 function restoreCommands(layout: ServiceLayout, database: string, backup: string): string[] {
@@ -320,18 +369,20 @@ function restoreCommands(layout: ServiceLayout, database: string, backup: string
 }
 
 /** The steps that put the previous version back: link, launch file, restart. Deleting the record comes last, once it runs. */
-function returnSteps(host: ServiceHost, layout: ServiceLayout, record: UpdateRecord, seen: Observed): { steps: Step[]; drop: Step } {
+function returnSteps(host: ServiceHost, layout: ServiceLayout, state: StateFolders, record: UpdateRecord, seen: Observed): { steps: Step[]; drop: Step } {
   const link = linkStep(host, layout.current, record.previous.target);
   const launch = record.launchFile.replaced && record.launchFile.path !== undefined && record.launchFile.previousText !== undefined
     ? writeStep(host, record.launchFile.path, record.launchFile.previousText, 0o600, false) : undefined;
-  const back = link.inPlace && (launch?.inPlace ?? true) && record.previous.sha256 !== undefined && runs(seen, record.previous.sha256);
+  const back = link.inPlace && (launch?.inPlace ?? true) && record.previous.sha256 !== undefined && runs(seen, record.previous.sha256)
+    // An update that changed only the launch file keeps the same build, so the build alone proves nothing: it restarts unless it already finished a restart with the old file.
+    && record.previous.target !== record.next.target;
   const restart = systemdStep(host, { kind: "restart", unit: layout.unitName }, back);
-  return { steps: [link, ...(launch ? [launch] : []), restart], drop: removeStep(host, layout.updateRecord, "update record") };
+  return { steps: [link, ...(launch ? [launch] : []), restart], drop: removeStep(host, state.record, "update record") };
 }
 
 /** Puts the previous version back and waits for it. The record is deleted only when it answers, so a rerun can try again. */
-async function putBack(host: ServiceHost, layout: ServiceLayout, record: UpdateRecord, wait: { timeoutMs: number; intervalMs: number }, out: Out, steps?: { steps: Step[]; drop: Step }): Promise<boolean> {
-  const plan = steps ?? returnSteps(host, layout, record, await observe(host, record.port));
+async function putBack(host: ServiceHost, layout: ServiceLayout, state: StateFolders, record: UpdateRecord, wait: { timeoutMs: number; intervalMs: number }, out: Out, steps?: { steps: Step[]; drop: Step }): Promise<boolean> {
+  const plan = steps ?? returnSteps(host, layout, state, record, await observe(host, record.port));
   const done = await execute(plan.steps, out);
   const old = done ? await ready(host, record.port, wait, record.previous.sha256) : { ok: false };
   if (old.ok) { await plan.drop.run(); return true; }
@@ -340,10 +391,10 @@ async function putBack(host: ServiceHost, layout: ServiceLayout, record: UpdateR
 }
 
 /** What to tell after the new version did not stay: where the data is, whether the schema moved, and how to restore. */
-async function reportReturn(host: ServiceHost, layout: ServiceLayout, record: UpdateRecord, database: string, back: boolean, out: Out): Promise<void> {
+async function reportReturn(host: ServiceHost, layout: ServiceLayout, state: StateFolders, record: UpdateRecord, database: string, back: boolean, out: Out): Promise<void> {
   const previous = basename(record.previous.target);
   if (back) out(`The previous version ${previous} is running again${record.launchFile.replaced ? ", with the launch file it had before" : ""}.`);
-  else out(`The previous version did not come back either. The unit ${layout.unitName} is left stopped, and ${layout.updateRecord} stays: run \`mandem service update --consumer ${layout.name}\` to try again. Read the log: ${layout.journalCommand}`);
+  else out(`The previous version did not come back either. The unit ${layout.unitName} is left stopped, and ${state.record} stays: run \`mandem service update --consumer ${layout.name}\` to try again. Read the log: ${layout.journalCommand}`);
   if (record.backup === undefined) return;
   out(`The database backup taken before the update is ${record.backup}.`);
   const after = await host.schemaDigest(database).catch(() => undefined);
@@ -354,12 +405,20 @@ async function reportReturn(host: ServiceHost, layout: ServiceLayout, record: Up
 }
 
 async function update(host: ServiceHost, layout: ServiceLayout, request: ServiceRequest, out: Out): Promise<number> {
-  const unit = installedUnit(host, layout);
-  const record = readRecord(host, layout);
-  if (record) return settle(host, layout, request, unit, record, out);
+  const found = readInstalled(host, layout);
+  if (found.update) {
+    refuseWhileRunning(layout, found);
+    if (!installedAnything(found)) refuse(unfinishedUpdate(layout, found));
+  }
+  const unit = installedUnit(layout, found);
+  if (found.update) {
+    if (!found.update.record) refuse(`${found.update.unreadable ?? "The update record cannot be read"}`);
+    return settle(host, layout, request, unit, found.update.record, out);
+  }
+  const state = unit.state;
   const checks: string[] = [`consumer ${layout.name} listens on port ${unit.port}, database ${unit.database}`];
   const dist = await readDist(host, request.from, layout, checks);
-  const previous = host.readLink(layout.current)!;
+  const previous = found.target!;
   const seen = await observe(host, unit.port);
   if (previous === dist.folder && request.launchConfig === undefined) {
     if (runs(seen, dist.sha["mandem-server"])) { out(`${layout.name} already runs ${dist.name}. Nothing to update.`); return 0; }
@@ -375,20 +434,21 @@ async function update(host: ServiceHost, layout: ServiceLayout, request: Service
   const wait = request.wait ?? defaultWait;
   const startedAt = host.now();
   const stamp = startedAt.toISOString().replace(/[:.]/gu, "-");
-  const backup = join(layout.backups, `coordination-${stamp}-${basename(previous)}.sqlite`);
+  const backup = join(state.backups, `coordination-${stamp}-${basename(previous)}.sqlite`);
   const hasDatabase = host.pathKind(unit.database) === "file";
   const previousSha = host.pathKind(join(previous, "mandem-server")) === "file" ? host.sha256(join(previous, "mandem-server")) : undefined;
   const launchPath = unit.launchFile;
   const previousLaunch = request.launchConfig !== undefined && launchPath !== undefined ? host.readText(launchPath) : undefined;
   const base: UpdateRecord = {
-    startedAt: startedAt.toISOString(), port: unit.port,
+    startedAt: startedAt.toISOString(), phase: "started", owner: { pid: host.pid, start: host.processStart(host.pid) ?? "unknown" }, port: unit.port,
     previous: { target: previous, ...(previousSha ? { sha256: previousSha } : {}) }, next: { target: dist.folder, sha256: dist.sha["mandem-server"] },
-    launchFile: request.launchConfig !== undefined && launchPath !== undefined ? { replaced: true, path: launchPath, ...(previousLaunch === undefined ? {} : { previousText: previousLaunch }) } : { replaced: false },
+    launchFile: request.launchConfig !== undefined && launchPath !== undefined
+      ? { replaced: true, path: launchPath, newSha256: host.sha256(request.launchConfig), ...(previousLaunch === undefined ? {} : { previousText: previousLaunch }) } : { replaced: false },
     ...(hasDatabase ? { backup } : {}),
   };
-  const recordStep = writeStep(host, layout.updateRecord, updateRecordText(base), 0o600);
+  const recordStep = writeStep(host, state.record, updateRecordText(base), 0o600);
   const planned = new Set<string>();
-  const staging = [...stagingSteps(host, layout, dist, planned), ...folderSteps(host, layout.backups, privateFolder, planned)];
+  const staging = [...stagingSteps(host, layout, dist, planned), ...folderSteps(host, state.backups, privateFolder, planned)];
   const backupLines = hasDatabase ? [`back up the database with VACUUM INTO: ${unit.database} -> ${backup} (the lock file DATABASE.owner is never copied; the schema digest is added to the record when the update starts)`]
     : [`no database at ${unit.database} yet, so there is nothing to back up`];
   const launchStep = request.launchConfig !== undefined && launchPath !== undefined ? copyStep(host, request.launchConfig, launchPath, 0o600) : undefined;
@@ -397,7 +457,7 @@ async function update(host: ServiceHost, layout: ServiceLayout, request: Service
   const steps: Step[] = [recordStep, ...staging, noteStep(...backupLines), noteStep(`ask again whether a launch is starting, just before ${layout.current} moves`),
     ...(launchStep ? [launchStep] : []), link, restart,
     noteStep(`wait up to ${wait.timeoutMs / 1000} seconds for http://127.0.0.1:${unit.port}/health to answer as the build ${dist.name} with its database working (HTTP 200, or 503 when Herdr is away, which is not a failure)`),
-    noteStep(`delete ${layout.updateRecord} once it does`),
+    noteStep(`delete ${state.record} once it does`),
     noteStep(`if it does not: move ${layout.current} back to ${previous}${launchStep ? ", write the old launch file back" : ""}, restart, wait for the previous build, delete the record, exit with an error, and print the backup and the commands to restore it by hand`)];
   const tail = [request.apply ? "" : "Nothing was changed. Run the same command with --apply to do this.", `Logs: ${layout.journalCommand}`].filter((line) => line !== "");
   show(out, `mandem service update ${layout.name}${request.apply ? " --apply" : " (plan only)"}`, checks, steps, tail);
@@ -405,9 +465,9 @@ async function update(host: ServiceHost, layout: ServiceLayout, request: Service
   // Nothing has changed until the record is written; from then on a rerun knows what this update was doing.
   const schemaBefore = hasDatabase ? await host.schemaDigest(unit.database).catch(() => undefined) : undefined;
   const started: UpdateRecord = { ...base, ...(schemaBefore ? { schemaBefore } : {}) };
-  const abandon = (): void => { try { host.removeFile(layout.updateRecord); } catch { /* the record stays; the next update settles it */ } };
-  try { host.writeFile(layout.updateRecord, updateRecordText(started), 0o600); out(`done: wrote ${layout.updateRecord}`); }
-  catch (error) { out(`FAILED: writing ${layout.updateRecord}: ${error instanceof Error ? error.message : String(error)}. Nothing was changed`); return 1; }
+  const abandon = (): void => { try { host.removeFile(state.record); } catch { /* the record stays; the next update settles it */ } };
+  try { host.writeFile(state.record, updateRecordText(started), 0o600); out(`done: wrote ${state.record}`); }
+  catch (error) { out(`FAILED: writing ${state.record}: ${error instanceof Error ? error.message : String(error)}. Nothing was changed`); return 1; }
   if (!(await execute(staging, out))) { abandon(); return 1; }
   if (hasDatabase) {
     try { await host.backupDatabase(unit.database, backup); out(`done: backed up the database to ${backup}`); }
@@ -419,19 +479,30 @@ async function update(host: ServiceHost, layout: ServiceLayout, request: Service
   try {
     if (launchStep) { await launchStep.run(); out(`done: ${launchStep.lines[0]}`); }
     await link.run(); await restart.run(); out(`done: ${link.lines[0]}`); out(`done: ${restart.lines[0]}`);
+    // The restart has returned: from here, the new build running with the new launch file is a finished update.
+    try { host.writeFile(state.record, updateRecordText({ ...started, phase: "restarted" }), 0o600); } catch { /* the phase stays "started": a rerun then restarts, which is safe */ }
   } catch (error) { failure = error instanceof Error ? error.message : String(error); }
   const answer = failure === "" ? await ready(host, unit.port, wait, dist.sha["mandem-server"]) : { ok: false };
   if (answer.ok) {
-    host.removeFile(layout.updateRecord);
+    host.removeFile(state.record);
     const away = answer.answer?.herdr === "disconnected";
     out(`${layout.name} now runs ${dist.name} and answers on port ${unit.port}.${away ? ` Herdr is away (${String(answer.answer?.herdrReason ?? "no reason given")}); that is not a failure of this update.` : ""}`);
     out(`Backup of the database before the update: ${hasDatabase ? backup : "none (there was no database)"}`);
     return 0;
   }
   out(`${layout.name} did not answer as ${dist.name} on port ${unit.port} within ${wait.timeoutMs / 1000} seconds${failure ? ` (${failure})` : ""}. Putting ${basename(previous)} back.`);
-  const back = await putBack(host, layout, started, wait, out);
-  await reportReturn(host, layout, started, unit.database, back, out);
+  const back = await putBack(host, layout, state, started, wait, out);
+  await reportReturn(host, layout, state, started, unit.database, back, out);
   return 1;
+}
+
+/** True when the update that the record describes has done everything it set out to do. */
+function updateIsDone(host: ServiceHost, layout: ServiceLayout, record: UpdateRecord, seen: Observed, link: string | undefined): boolean {
+  if (link !== record.next.target || !runs(seen, record.next.sha256)) return false;
+  const file = record.launchFile;
+  if (file.replaced && file.path !== undefined && file.newSha256 !== undefined && !(host.pathKind(file.path) === "file" && host.sha256(file.path) === file.newSha256)) return false;
+  // Moving to another build is proved by the build that runs. An update to the same build (a new launch file) is proved only by its restart.
+  return record.previous.target !== record.next.target || record.phase === "restarted";
 }
 
 /** Finishes an update that was interrupted: the new version stays when it runs and answers, otherwise the previous one is put back. */
@@ -440,52 +511,67 @@ async function settle(host: ServiceHost, layout: ServiceLayout, request: Service
   const seen = await observe(host, record.port);
   const link = host.readLink(layout.current);
   const checks = [
-    `an update of ${layout.name} from ${basename(record.previous.target)} to ${basename(record.next.target)} started at ${record.startedAt} and did not finish (${layout.updateRecord})`,
+    `an update of ${layout.name} from ${basename(record.previous.target)} to ${basename(record.next.target)} started at ${record.startedAt} and did not finish (${unit.state.record})`,
     `${layout.current} names ${link === undefined ? "nothing" : basename(link)}; ${describeRunning(seen)}`,
   ];
+  // A build given with --from is only compared with the update that is settled; settling never installs it.
+  let asked: string | undefined;
+  if (request.from !== undefined) {
+    const dist = await readDist(host, request.from, layout, []);
+    if (dist.folder !== record.next.target) { asked = dist.name; checks.push(`you asked for ${dist.name}, which is not the build of the update that did not finish; settling does not install it`); }
+  }
   const title = `mandem service update ${layout.name}${request.apply ? " --apply" : " (plan only)"}, settling the update that did not finish`;
   const tail = [request.apply ? "" : "Nothing was changed. Run the same command with --apply to do this."].filter((line) => line !== "");
-  if (link === record.next.target && runs(seen, record.next.sha256)) {
-    const drop = removeStep(host, layout.updateRecord, "update record");
+  const notInstalled = (): string => `You asked for ${asked}, which was NOT installed. Run \`mandem service update --consumer ${layout.name} --from DIST\` again to install it.`;
+  if (updateIsDone(host, layout, record, seen, link)) {
+    const drop = removeStep(host, unit.state.record, "update record");
     show(out, title, [...checks, `the new version ${basename(record.next.target)} runs and answers, so the update did finish`], [drop], tail);
     if (!request.apply) return 0;
     await drop.run();
     out(`${layout.name} runs ${basename(record.next.target)} and answers on port ${record.port}. The update has finished.`);
+    if (asked !== undefined) { out(notInstalled()); return 1; }
     return 0;
   }
+  if (host.pathKind(record.previous.target) !== "folder") {
+    refuse(`The update did not finish and the new version does not run as it should, but the previous version's folder ${record.previous.target} is gone, so it cannot be put back. `
+      + `Nothing was changed. The way out keeps the database: run \`mandem service remove --consumer ${layout.name} --force --apply\`, then \`mandem service install --consumer ${layout.name} --from DIST ...\` with a build that works`);
+  }
   await guard(host, record.port, request.force, checks);
-  const plan = returnSteps(host, layout, record, seen);
+  const plan = returnSteps(host, layout, unit.state, record, seen);
   show(out, title, [...checks, "the new version does not run as it should, so the previous version is put back"],
     [...plan.steps, noteStep(`wait up to ${wait.timeoutMs / 1000} seconds for the previous build to answer`), plan.drop], tail);
   if (!request.apply) return 0;
-  const back = await putBack(host, layout, record, wait, out, plan);
-  await reportReturn(host, layout, record, unit.database, back, out);
+  const back = await putBack(host, layout, unit.state, record, wait, out, plan);
+  await reportReturn(host, layout, unit.state, record, unit.database, back, out);
   if (back) out(`The update did not finish and has been undone. Run \`mandem service update --consumer ${layout.name} --from DIST\` to try again.`);
+  if (asked !== undefined) out(notInstalled());
   return 1;
 }
 
 // ---- remove --------------------------------------------------------------------------------------------------------
 
 async function remove(host: ServiceHost, layout: ServiceLayout, request: ServiceRequest, out: Out): Promise<number> {
-  const text = host.readText(layout.unitFile);
-  const flags = text === undefined ? undefined : unitFlags(text);
-  const present = text !== undefined || host.pathKind(layout.current) !== "none" || host.isLink(layout.current);
+  const found = readInstalled(host, layout);
+  const flags = found.flags;
+  const present = installedAnything(found) || host.isLink(layout.current) || found.update !== undefined;
   const checks: string[] = [`consumer ${layout.name}`];
   if (!present) { out(`${layout.name} is not installed (no ${layout.unitFile}, no ${layout.current}). Nothing to remove.`); return 0; }
-  if (host.readText(layout.updateRecord) !== undefined) {
-    if (!request.force) refuse(`${unfinishedUpdate(layout)}. Or run \`remove\` again with --force, which also deletes that record`);
-    checks.push(`going on although an update did not finish, because of --force; ${layout.updateRecord} is deleted`);
+  if (found.update) {
+    refuseWhileRunning(layout, found);
+    // With no unit and no link there is nothing to settle, so the record alone needs no --force.
+    if (installedAnything(found) && !request.force) refuse(`${unfinishedUpdate(layout, found)}. Or run \`remove\` again with --force, which also deletes that record`);
+    checks.push(installedAnything(found) ? `going on although an update did not finish, because of --force; ${found.state.record} is deleted` : `${found.state.record} is left over from an update; it is deleted`);
   }
   if (flags?.port !== undefined) await guard(host, flags.port, request.force, checks);
-  const unitThere = text !== undefined;
+  const unitThere = found.unitText !== undefined;
   const steps: Step[] = [
     ...(unitThere ? [systemdStep(host, { kind: "disable-now", unit: layout.unitName })] : []),
     removeStep(host, layout.unitFile, "unit file"),
     // Always: a reload that failed the first time is done the second, and a reload that is not needed is harmless.
     systemdStep(host, { kind: "daemon-reload" }),
     removeStep(host, layout.current, "link"),
-    removeStep(host, layout.updateRecord, "update record"),
-    noteStep("kept, never deleted by this command:", `  database and its lock file: ${flags?.database ?? layout.database} (and DATABASE.owner beside it)`, `  backups: ${layout.backups}`,
+    removeStep(host, found.state.record, "update record"),
+    noteStep("kept, never deleted by this command:", `  database and its lock file: ${found.database} (and DATABASE.owner beside it)`, `  backups: ${found.state.backups}`,
       `  installed versions: ${layout.versions}`, `  launch file and configuration: ${layout.configFolder}`),
   ];
   show(out, `mandem service remove ${layout.name}${request.apply ? " --apply" : " (plan only)"}`, checks, steps, [request.apply ? "" : "Nothing was changed. Run the same command with --apply to do this."].filter((line) => line !== ""));
@@ -495,13 +581,27 @@ async function remove(host: ServiceHost, layout: ServiceLayout, request: Service
 
 // ---- status --------------------------------------------------------------------------------------------------------
 
+function updateLines(layout: ServiceLayout, found: Found, out: Out): void {
+  const update = found.update;
+  if (!update) return;
+  if (!update.record) { out(`UPDATE RECORD UNREADABLE: ${update.unreadable ?? "unknown"}`); return; }
+  const record = update.record;
+  const what = `from ${basename(record.previous.target)} to ${basename(record.next.target)}, started ${record.startedAt}${record.backup ? `; backup ${record.backup}` : ""}`;
+  if (update.ownerRunning) out(`UPDATE RUNNING: ${what}; process ${update.ownerRunning.pid} is still running`);
+  else out(`UPDATE NOT FINISHED: ${what}. ${installedAnything(found) ? `Run \`mandem service update --consumer ${layout.name}\` to finish it or put the previous version back` : `There is no unit and no link: \`mandem service remove --consumer ${layout.name} --apply\` deletes the record`}`);
+}
+
 async function status(host: ServiceHost, layout: ServiceLayout, request: ServiceRequest, out: Out): Promise<number> {
-  const text = host.readText(layout.unitFile);
-  const target = host.readLink(layout.current);
-  if (text === undefined && target === undefined) { out(`${layout.name} is not installed (no ${layout.unitFile}, no ${layout.current}).`); return 1; }
-  const flags = text === undefined ? undefined : unitFlags(text);
+  const found = readInstalled(host, layout);
+  const target = found.target;
+  if (!installedAnything(found)) {
+    out(`${layout.name} is not installed (no ${layout.unitFile}, no ${layout.current}).`);
+    updateLines(layout, found, out);
+    return 1;
+  }
+  const flags = found.flags;
   const port = flags?.port ?? (request.port === undefined ? undefined : servicePort(request.port));
-  out(`service ${layout.unitName}: ${text === undefined ? "unit file missing" : await host.isActive(layout.unitName)}`);
+  out(`service ${layout.unitName}: ${found.unitText === undefined ? "unit file missing" : await host.isActive(layout.unitName)}`);
   out(`linked version: ${target === undefined ? "no current link" : `${basename(target)} (${target})`}`);
   const answer = port === undefined ? undefined : await host.health(port);
   const seen = observed(answer);
@@ -518,13 +618,7 @@ async function status(host: ServiceHost, layout: ServiceLayout, request: Service
     const launches = body.launches as { starting?: number; uncertain?: number; earliestRelease?: string } | undefined;
     if (launches) out(`launches: ${launches.starting ?? 0} starting, ${launches.uncertain ?? 0} uncertain${launches.earliestRelease ? `, the first can be released after ${launches.earliestRelease}` : ""}`);
   }
-  const recordText = host.readText(layout.updateRecord);
-  if (recordText !== undefined) {
-    try {
-      const record = parseUpdateRecord(recordText, layout.updateRecord);
-      out(`UPDATE NOT FINISHED: from ${basename(record.previous.target)} to ${basename(record.next.target)}, started ${record.startedAt}${record.backup ? `; backup ${record.backup}` : ""}. Run \`mandem service update --consumer ${layout.name}\` to finish it or put the previous version back`);
-    } catch (error) { out(`UPDATE RECORD UNREADABLE: ${error instanceof Error ? error.message : String(error)}`); }
-  }
+  updateLines(layout, found, out);
   const notes: string[] = [];
   lingerNote(await host.linger(), notes);
   for (const note of notes) out(`linger: ${note}`);

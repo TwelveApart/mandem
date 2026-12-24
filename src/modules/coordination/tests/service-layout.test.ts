@@ -1,7 +1,7 @@
 /** @fileoverview The pure parts of the service installer: layout, quoting, the unit text, the flags a unit names, and the command line. */
 import { describe, expect, it } from "vitest";
 import { consumerDatabasePath } from "../infrastructure/serve-options";
-import { execStartWords, quoteArg, serviceLayout, servicePort, splitWords, systemctlArgs, parseUpdateRecord, sumsText, unitFlags, unitText, updateRecordText, versionFolderName, versionFromOutput } from "../domain/service-layout";
+import { execStartWords, quoteArg, serviceLayout, servicePort, splitWords, systemctlArgs, parseUpdateRecord, stateFolders, sumsText, unitFlags, unitText, updateRecordText, versionFolderName, versionFromOutput } from "../domain/service-layout";
 
 const env = { HOME: "/home/u", XDG_DATA_HOME: "/data", XDG_STATE_HOME: "/state", XDG_CONFIG_HOME: "/config" };
 
@@ -9,7 +9,7 @@ describe("service layout", () => {
   it("puts versions in one shared folder, and current, state, backups, config and the unit under the consumer's name", () => {
     expect(serviceLayout(env, "alpha")).toMatchObject({
       unitName: "mandem-alpha.service", unitFile: "/config/systemd/user/mandem-alpha.service", versions: "/data/mandem/versions", current: "/data/mandem/consumers/alpha/current",
-      database: "/state/mandem/consumers/alpha/coordination.sqlite", backups: "/state/mandem/consumers/alpha/backups", launchFile: "/config/mandem/consumers/alpha/launch.json",
+      database: "/state/mandem/consumers/alpha/coordination.sqlite", launchFile: "/config/mandem/consumers/alpha/launch.json",
       journalCommand: "journalctl --user -u mandem-alpha.service",
     });
     expect(serviceLayout({ HOME: "/home/u" }, "alpha").versions).toBe("/home/u/.local/share/mandem/versions");
@@ -30,8 +30,9 @@ describe("service layout", () => {
     expect(consumerDatabasePath("alpha", empty)).toBe(layout.database);
   });
 
-  it("names the update record next to the database", () => {
-    expect(serviceLayout(env, "alpha").updateRecord).toBe("/state/mandem/consumers/alpha/update.json");
+  it("finds the backups and the update record beside whatever database a unit names", () => {
+    expect(stateFolders("/state/mandem/consumers/alpha/coordination.sqlite")).toEqual({ folder: "/state/mandem/consumers/alpha", backups: "/state/mandem/consumers/alpha/backups", record: "/state/mandem/consumers/alpha/update.json" });
+    expect(stateFolders("/elsewhere/db.sqlite").record).toBe("/elsewhere/update.json");
   });
 
   it("accepts a whole port from 1 to 65535 and never 8991", () => {
@@ -84,16 +85,16 @@ describe("the unit", () => {
 });
 
 describe("the update record", () => {
-  const record = { startedAt: "2026-12-24T10:00:00.000Z", port: 8201, previous: { target: "/v/0.1.0-aaa", sha256: "a".repeat(64) }, next: { target: "/v/0.2.0-bbb", sha256: "b".repeat(64) },
-    launchFile: { replaced: true, path: "/c/launch.json", previousText: "{\"old\":true}\n" }, backup: "/s/backups/x.sqlite", schemaBefore: "c".repeat(64) };
+  const record = { startedAt: "2026-12-24T10:00:00.000Z", phase: "restarted" as const, owner: { pid: 4242, start: "98765" }, port: 8201, previous: { target: "/v/0.1.0-aaa", sha256: "a".repeat(64) }, next: { target: "/v/0.2.0-bbb", sha256: "b".repeat(64) },
+    launchFile: { replaced: true, path: "/c/launch.json", previousText: "{\"old\":true}\n", newSha256: "d".repeat(64) }, backup: "/s/backups/x.sqlite", schemaBefore: "c".repeat(64) };
 
   it("is read back as it was written, launch file text and all", () => {
     expect(parseUpdateRecord(updateRecordText(record), "update.json")).toEqual(record);
-    const small = { startedAt: record.startedAt, port: 1, previous: { target: "/p" }, next: record.next, launchFile: { replaced: false } };
+    const small = { startedAt: record.startedAt, phase: "started" as const, owner: record.owner, port: 1, previous: { target: "/p" }, next: record.next, launchFile: { replaced: false } };
     expect(parseUpdateRecord(updateRecordText(small), "update.json")).toEqual(small);
   });
 
   it("refuses text that mandem did not write, naming the file", () => {
-    for (const bad of ["", "not json", "[]", "{\"version\":2}", JSON.stringify({ version: 1, port: 1 })]) expect(() => parseUpdateRecord(bad, "/s/update.json"), bad).toThrow(/\/s\/update.json is not a record/u);
+    for (const bad of ["", "not json", "[]", "{\"version\":2}", JSON.stringify({ version: 1, port: 1 }), JSON.stringify({ ...JSON.parse(updateRecordText(record)), phase: "later" })]) expect(() => parseUpdateRecord(bad, "/s/update.json"), bad).toThrow(/\/s\/update.json is not a record/u);
   });
 });

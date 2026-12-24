@@ -26,6 +26,8 @@ export interface Machine {
   running(): string | undefined;
   /** Stops the fake process, as if it died. */
   crash(): void;
+  /** Makes the fake service run as this build, as if it had been started earlier from another file. */
+  runAs(sha256: string): void;
   /** Moves the fake clock on, as time passing between two commands. */
   tick(ms: number): void;
   herdr(): string;
@@ -66,7 +68,8 @@ start() {
   touch '${control}/active'
 }
 case "$2" in
-  enable|restart|start) start;;
+  enable|start) if [ -f '${control}/active' ] && [ -f '${control}/running' ]; then :; else start; fi;; # enable --now leaves a running unit alone, as systemd does
+  restart) start;;
   disable|stop) rm -f '${control}/active' '${control}/running';;
   is-active) if [ -f '${control}/active' ]; then echo active; else echo inactive; exit 3; fi;;
 esac`);
@@ -79,6 +82,7 @@ esac`);
     health: { answer: ({ sha256 }) => ({ status: 200, body: { ok: true, herdr: "connected", build: { version: "x", sha256 } } }), build: (sha256) => ({ version: "x", sha256 }) },
     launches: { rows: [] },
   };
+  let hosts = 0;
   let clock = Date.parse("2026-12-24T10:11:12.345Z");
   const refused = (): Error => Object.assign(new Error("Unable to connect"), { code: "ConnectionRefused" });
   const walk = (folder: string, found: string[]): string[] => {
@@ -106,6 +110,7 @@ esac`);
     running: () => (existsSync(join(control, "running")) ? readFileSync(join(control, "running"), "utf8").trim() : undefined),
     crash: () => rmSync(join(control, "running"), { force: true }),
     tick: (ms) => { clock += ms; },
+    runAs: (sha256) => { writeFileSync(join(control, "running"), sha256); writeFileSync(join(control, "active"), ""); },
     herdr: () => join(bin, "herdr"),
     launchFile(profile = "builder") {
       const path = join(root, `launch-${profile}.json`);
@@ -135,7 +140,8 @@ esac`);
           return Response.json(answer.body, { status: answer.status });
         }) as typeof fetch,
       });
-      return { ...real, ...overrides };
+      // Every command is a new fake process, and none of them runs after the command ends, unless a test says so.
+      return { ...real, pid: 400_000 + ++hosts, processStart: () => undefined, ...overrides };
     },
     tree: () => [...walk(home, []), ...walk(control, []).filter((path) => !path.endsWith("systemctl.log"))].sort(),
     cleanup: () => rmSync(root, { recursive: true, force: true }),

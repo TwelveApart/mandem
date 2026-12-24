@@ -51,6 +51,15 @@ export function createServiceHost(options: ServiceHostOptions): ServiceHost {
   };
   return {
     platform: options.platform ?? process.platform,
+    pid: process.pid,
+    // Field 22 of /proc/PID/stat is the start time in ticks since boot; the name in field 2 may hold spaces, so read after its closing bracket.
+    processStart(pid) {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        return fields[19];
+      } catch { return undefined; }
+    },
     env: options.env,
     pathKind(path): PathKind {
       try { return statSync(path).isDirectory() ? "folder" : "file"; } catch { return "none"; }
