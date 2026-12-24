@@ -217,14 +217,31 @@ recorded with, the report reviewed this head, and every finding that does not bl
 exists. A comment in the old form is refused, and the review is recorded again. A missing, pending,
 error, failed, unreadable or untyped status or comment
 refuses, and the message says what to do next. GitHub also refuses the merge until
-`repository-quality` passes on that head.
+`repository-quality` passes on that head. Once the operator has applied the ruleset in `repositoryRuleset`,
+GitHub also refuses any merge, from the web page or a plain `gh pr merge`, of a head that has no `independent-review`
+`success` status: the rule no longer depends on which command merges. Every pull request then needs a review status,
+including a small fix of the operator's own, a head that changes (for example after `main` moves) needs a new one, and
+a reviewer outage blocks `main`. The ruleset has no bypass actor and GitHub waits for the status without a time limit.
+When no reviewer session is available, the operator reviews the exact head and records the review with the same
+command as any other, under their own name as `--reviewer-session`, as a reviewer who did not write the change. The
+operator writes the report in the typed form above, with `Reviewed:` set to the full head. The command derives the
+verdict, so the operator cannot record a clean verdict over a finding that blocks. Then the merge command asks for
+`--finding-issue` for each finding that does not block, as for every review. Changing the ruleset by hand in GitHub's
+settings is the last resort, and only the operator does it; `bun run repository-ruleset:check` shows when it is
+restored. Nobody else posts the status directly. A change that the operator wrote, or wrote with an agent, cannot be
+reviewed by the operator, because `review:record` refuses a reviewer who is an author, and that refusal stays. For
+such a change, wait for a reviewer. In an emergency, the operator changes the ruleset in GitHub's settings, merges
+on GitHub, restores the ruleset, runs `bun run repository-ruleset:check` until it passes, and records why in the
+native issue.
 
 The comment records who reviewed, and the status does not. The merge command reads the report from the
 comment, but it does not check who reviewed.
 `review:record` refuses a reviewer who is an author, but anyone with write access can also post the
 status directly. The orchestrating agent is responsible for naming every author session accurately and
-for posting the status only through `review:record`. Making `independent-review` a required check in
-the ruleset is a separate operator decision.
+for posting the status only through `review:record`. The operator decided that `independent-review` is a required
+check in the ruleset. `repositoryRuleset` lists it. Until the operator gives the separate `apply-ruleset` approval and
+the ruleset is applied, the live ruleset requires only `repository-quality`, and only `pr:merge:reviewed` enforces the
+review.
 
 During implementation, keep `Progress`, `Surprises & Discoveries`, `Decision Log`, and
 `Outcomes & Retrospective` current. Continue through approved milestones without asking the

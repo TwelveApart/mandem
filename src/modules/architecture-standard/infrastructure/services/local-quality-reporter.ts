@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 
 export type QualityCommandRunner = (command: readonly string[], cwd: string, logFile: string, environment?: NodeJS.ProcessEnv) => Promise<{ exitCode: number; stdout: string }>;
 export interface LocalQualityOptions { pr: number; sha: string; repositoryRoot?: string; logDirectory?: string; }
-const repository = "BrandonJF/mandem";
+const repository = "TwelveApart/mandem";
 const qualityCommands = [["bun", "install", "--frozen-lockfile"], ["bun", "run", "check"], ["bun", "run", "build"], ["git", "issue", "fsck"]];
 
 const credentialNames = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
