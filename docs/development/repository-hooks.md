@@ -22,7 +22,10 @@ Repository administrators can verify the required `main` protection with
 `bun run repository-ruleset:apply`; the command requires an authenticated GitHub CLI session with
 repository administration permission and an exact `apply-ruleset` approval recorded in the native
 issue. The command validates the plan, ruleset, implementation commit, clean tracked worktree, and
-local/remote issue-ref match before its first GitHub write.
+local/remote issue-ref match before its first GitHub write. `repository-ruleset:check` is read-only. It does not
+count as a difference the fields that GitHub adds to the pull-request rule when they hold GitHub's own default
+(`required_reviewers`, `dismissal_restriction` and `require_extra_approval_for_unattributed_changes`). It does count
+any other value of them, and any other added field, as a difference.
 
 A pull request merges after a fresh session that did not write it reviews its exact head and finds
 nothing that must be fixed. Record that verdict with `bun run review:record`, which posts the review
@@ -30,5 +33,7 @@ text as a pull request comment and an `independent-review` commit status on the 
 run pr:merge:reviewed -- --repository TwelveApart/mandem --pull-request <number> --head <full-sha>`. The
 command refuses unless the pull request is open, targets `main` and is at that head, and the newest
 `independent-review` status on the head is `success`. It then asks GitHub to merge only if the head
-still matches. GitHub also requires `repository-quality` to pass. The operator does not approve
+still matches. GitHub also requires `repository-quality` to pass, and, once the operator has applied the ruleset
+in `scripts/configure-repository-ruleset.ts`, an `independent-review` status that is `success` on the head, for
+every way of merging. The operator does not approve
 individual merges. `.agents/OPERATING.md` has the full rule.

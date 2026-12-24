@@ -28,16 +28,30 @@ function client(responses: readonly { readonly exitCode: number; readonly output
   };
 }
 
-function githubReadback(id: number): Record<string, unknown> {
+/** What GitHub returns for the ruleset: the fields the script sets, plus the ones GitHub adds with their default values. */
+const githubAdded = {
+  required_reviewers: [],
+  dismissal_restriction: { enabled: false, allowed_actors: [] },
+  require_extra_approval_for_unattributed_changes: true,
+};
+
+function githubReadback(id: number, pullRequestParameters: Record<string, unknown> = githubAdded): Record<string, unknown> {
   return {
     ...repositoryRuleset,
     id,
+    node_id: "RRS_example",
+    source_type: "Repository",
     rules: repositoryRuleset.rules.map((rule) =>
       rule.type === "pull_request"
-        ? { ...rule, parameters: { ...rule.parameters, required_reviewers: [] } }
+        ? { ...rule, parameters: { ...rule.parameters, ...pullRequestParameters } }
         : rule,
     ),
   };
+}
+
+const loggedIn = { exitCode: 0, output: "github.com\n  ✓ Logged in" };
+function checkWith(readback: Record<string, unknown>) {
+  return client([loggedIn, { exitCode: 0, output: `${JSON.stringify({ id: 7, name: repositoryRuleset.name })}\n` }, { exitCode: 0, output: JSON.stringify(readback) }]);
 }
 
 describe("configure repository ruleset", () => {
@@ -95,6 +109,36 @@ describe("configure repository ruleset", () => {
     ]);
     await expect(configureRepositoryRuleset("check", checking.gh, async () => {})).resolves.toEqual({ id: 7, changed: false });
     expect(checking.calls).toHaveLength(3);
+  });
+
+  it("requires both repository-quality and independent-review on main, in that order", () => {
+    const checks = repositoryRuleset.rules.find((rule) => rule.type === "required_status_checks");
+    expect(checks && "parameters" in checks ? checks.parameters.required_status_checks : undefined).toEqual([{ context: "repository-quality" }, { context: "independent-review" }]);
+  });
+
+  it("calls the live ruleset, which requires only repository-quality, a difference, so an apply would update it", async () => {
+    const live = githubReadback(7);
+    const liveRules = (live.rules as { type: string; parameters?: Record<string, unknown> }[]).map((rule) => (rule.type === "required_status_checks" ? { ...rule, parameters: { ...rule.parameters, required_status_checks: [{ context: "repository-quality" }] } } : rule));
+    await expect(configureRepositoryRuleset("check", checkWith({ ...live, rules: liveRules }).gh, async () => {})).rejects.toMatchObject({ exitCode: 1 });
+  });
+
+  it("accepts the fields GitHub adds with their default values (#67), and a read-back after apply that carries them", async () => {
+    await expect(configureRepositoryRuleset("check", checkWith(githubReadback(7)).gh, async () => {})).resolves.toEqual({ id: 7, changed: false });
+    const created = githubReadback(23);
+    const applying = client([loggedIn, { exitCode: 0, output: "" }, { exitCode: 0, output: JSON.stringify(created) }, { exitCode: 0, output: JSON.stringify(created) }]);
+    await expect(configureRepositoryRuleset("apply", applying.gh, async () => {})).resolves.toEqual({ id: 23, changed: true });
+  });
+
+  it("still calls a difference any added field that is not its default, so a loosened rule is never hidden", async () => {
+    for (const changed of [
+      { require_extra_approval_for_unattributed_changes: false },
+      { dismissal_restriction: { enabled: true, allowed_actors: [] } },
+      { dismissal_restriction: { enabled: false, allowed_actors: [{ actor_id: 1, actor_type: "User" }] } },
+      { required_reviewers: [{ reviewer: { id: 1, type: "Team" }, minimum_approvals: 1 }] },
+      { some_future_field: true },
+    ]) {
+      await expect(configureRepositoryRuleset("check", checkWith(githubReadback(7, { ...githubAdded, ...changed })).gh, async () => {}), JSON.stringify(changed)).rejects.toMatchObject({ exitCode: 1 });
+    }
   });
 
   it("rejects drift, duplicate names, unauthenticated, and unauthorized responses without mutation", async () => {

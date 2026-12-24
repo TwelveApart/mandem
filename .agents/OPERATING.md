@@ -198,14 +198,20 @@ Merge through `bun run pr:merge:reviewed -- --repository TwelveApart/mandem --pu
 head. It reads the newest `independent-review` status on that head and merges only when it is
 `success`, using GitHub's `--match-head-commit`. A missing, pending, error, failed or unreadable status
 refuses, and the message says what to do next. GitHub also refuses the merge until
-`repository-quality` passes on that head.
+`repository-quality` passes on that head. Once the operator has applied the ruleset in `repositoryRuleset`,
+GitHub also refuses any merge, from the web page or a plain `gh pr merge`, of a head that has no `independent-review`
+`success` status: the rule no longer depends on which command merges. Every pull request then needs a review status,
+including a small fix of the operator's own, a head that changes (for example after `main` moves) needs a new one, and
+a reviewer outage blocks `main`.
 
 The comment records who reviewed, and the status does not. The merge command reads only the status,
 so it cannot check who reviewed.
 `review:record` refuses a reviewer who is an author, but anyone with write access can also post the
 status directly. The orchestrating agent is responsible for naming every author session accurately and
-for posting the status only through `review:record`. Making `independent-review` a required check in
-the ruleset is a separate operator decision.
+for posting the status only through `review:record`. The operator decided that `independent-review` is a required
+check in the ruleset. `repositoryRuleset` lists it. Until the operator gives the separate `apply-ruleset` approval and
+the ruleset is applied, the live ruleset requires only `repository-quality`, and only `pr:merge:reviewed` enforces the
+review.
 
 During implementation, keep `Progress`, `Surprises & Discoveries`, `Decision Log`, and
 `Outcomes & Retrospective` current. Continue through approved milestones without asking the

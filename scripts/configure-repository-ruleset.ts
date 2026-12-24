@@ -1,4 +1,5 @@
 /** @fileoverview Creates, updates, and verifies Mandem's GitHub repository ruleset. */
+import { reviewContext } from "../src/modules/architecture-standard/domain/independent-review";
 import { assertRulesetApproval } from "./check-approval";
 
 const apiVersion = "X-GitHub-Api-Version: 2026-03-10";
@@ -26,7 +27,9 @@ export const repositoryRuleset = {
       type: "required_status_checks",
       parameters: {
         do_not_enforce_on_create: false,
-        required_status_checks: [{ context: "repository-quality" }],
+        // A merge needs the quality check and a review verdict (`bun run review:record`) on the exact head. With
+        // strict checks, a head that changes (for example after `main` moves) needs its own review status again.
+        required_status_checks: [{ context: "repository-quality" }, { context: reviewContext }],
         strict_required_status_checks_policy: true,
       },
     },
@@ -87,6 +90,21 @@ function conforms(value: RemoteRuleset): boolean {
   return stableJson(definition) === stableJson(repositoryRuleset);
 }
 
+/**
+ * Fields that GitHub adds to a pull-request rule when the script does not set them, with the values that mean "off" or
+ * GitHub's own default. The read-back is compared without a field that has exactly this value, so the check does not
+ * call GitHub's own additions a difference (#67). Any other value of these fields, and any field that is not listed
+ * here, is still a difference: a rule loosened by hand is never hidden.
+ */
+const githubPullRequestDefaults: Readonly<Record<string, unknown>> = {
+  required_reviewers: [],
+  dismissal_restriction: { enabled: false, allowed_actors: [] },
+  require_extra_approval_for_unattributed_changes: true,
+};
+
+/** What the script itself sets on the pull-request rule: never dropped from the comparison. */
+const ownPullRequestParameters: Readonly<Record<string, unknown>> = repositoryRuleset.rules.find((rule) => rule.type === "pull_request")?.parameters ?? {};
+
 function normalizeRules(value: unknown): unknown {
   if (!Array.isArray(value)) return value;
   return value.map((rule: unknown) => {
@@ -96,8 +114,8 @@ function normalizeRules(value: unknown): unknown {
       return rule;
     }
     const parameters = { ...(record.parameters as Record<string, unknown>) };
-    if (Array.isArray(parameters.required_reviewers) && parameters.required_reviewers.length === 0) {
-      delete parameters.required_reviewers;
+    for (const [name, standard] of Object.entries(githubPullRequestDefaults)) {
+      if (name in parameters && !(name in ownPullRequestParameters) && stableJson(parameters[name]) === stableJson(standard)) delete parameters[name];
     }
     return { ...record, parameters };
   });
