@@ -512,6 +512,11 @@ the operator. Do not stop or restart the real Herdr server to test reconnecting:
   running here?" (rule 6). Also: the probe lists panes too and a wake that failed as unavailable is retried once by
   the next good probe; a live wake clears its row; a retry removes only the row it read (rule 3).
 
+- 2026-12-24: the local reporter found two flaky tests from #78 while 4b was built. One was a real race: the probe
+  that a failed live wake asks for can finish before the dispatcher knows the wake failed, so the "retry at the next
+  good probe" waited for the periodic probe. The dispatcher now asks for a probe after it sets the flag. The other
+  was a test that sampled health once while a freshly written script could fail one exec; it now waits.
+
 ## Current result
 
 Parts 1 and 2 are merged (#65, #73). Part 3 is merged as #76 (60ae2c1). Pull request 4a (#78) is the service

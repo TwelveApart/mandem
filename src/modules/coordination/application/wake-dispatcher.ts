@@ -37,6 +37,11 @@ export interface WakeDispatcherOptions {
   onProblem?(text: string): void;
   /** Called with a sentence for a prompt that timed out, which may have arrived and is not sent again. */
   onPossiblyDelivered?(text: string): void;
+  /**
+   * Called after a live wake failed as unavailable and `needsRetry` is set, so the service probes Herdr now: the probe
+   * that the failed call asked for may already have finished before the dispatcher knew the wake failed.
+   */
+  askForProbe?(): void;
   /** True once the service is stopping, so a retry ends between sessions. */
   stopped?(): boolean;
 }
@@ -111,7 +116,7 @@ export function createWakeDispatcher(options: WakeDispatcherOptions): WakeDispat
         sent = await deliver(message.topic, message.id, message.type === "stream.need", 1);
       } catch (error) {
         if (error instanceof PossiblyDelivered) { noteDelivered(message.topic, message.id, error); return; }
-        if (error instanceof HerdrUnavailable) retryNext = true;
+        if (error instanceof HerdrUnavailable) { retryNext = true; options.askForProbe?.(); }
         const text = error instanceof Error ? error.message : String(error);
         options.onFailure?.(`Message ${message.id} for ${message.topic.slice(prefix.length)}: ${text}`);
         try { await store.keep({ id: message.id, topic: message.topic, type: message.type }, options.now().toISOString(), text); }

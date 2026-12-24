@@ -184,6 +184,7 @@ function startOwned(options: CoordinationServerOptions, databasePath: string) {
     onProblem: (text) => console.error(`mandem: ${text}`),
     onPossiblyDelivered: (text) => console.error(`mandem: ${text}`),
     stopped: () => stopping,
+    askForProbe: () => { void connection?.check(); },
   }) : undefined;
   subscriptions.subscribe(undefined, message => {
     const dispatcher = wake.dispatcher;

@@ -21,14 +21,14 @@ function setup(options: { registered?: Record<string, { paneId?: string }>; agen
   const failures: string[] = [];
   const problems: string[] = [];
   const possibly: string[] = [];
-  const state = { stopped: false, dbFails: false, removeFails: false, afterWake: undefined as undefined | (() => Promise<void>) };
+  const state = { probes: 0, stopped: false, dbFails: false, removeFails: false, afterWake: undefined as undefined | (() => Promise<void>) };
   const store = createSqliteWakeStore(db);
   const make = () => createWakeDispatcher({
     store: { ...store, async keep(...args) { if (state.dbFails) throw new Error("database is locked"); return store.keep(...args); }, async remove(...args) { if (state.removeFails) throw new Error("database is locked"); return store.remove(...args); } },
     herdr: { readServer: () => io.readServer(), wake: async (...args) => { await io.wake(...args); await state.afterWake?.(); } }, now: () => new Date(time),
     sessions: { async get(session) { return registered[session] ? { paneId: registered[session]?.paneId } : undefined; } },
     messages: { async unacknowledgedSince(topic, id) { return sent.filter((candidate) => candidate.startsWith(`${topic}#`) && Number(candidate.split("#")[1]) >= Number(id) && !acked.has(candidate)).length; } },
-    onFailure: (text) => failures.push(text), onProblem: (text) => problems.push(text), onPossiblyDelivered: (text) => possibly.push(text), stopped: () => state.stopped,
+    onFailure: (text) => failures.push(text), onProblem: (text) => problems.push(text), onPossiblyDelivered: (text) => possibly.push(text), stopped: () => state.stopped, askForProbe: () => { state.probes++; },
   });
   /** A message exists in the inbox, then its wake is tried. */
   const post = async (dispatcher: ReturnType<typeof make>, m: PlaneMessage) => { sent.push(`${m.topic}#${m.id}`); await dispatcher.attempt(m); };
@@ -211,6 +211,7 @@ test("a wake that failed as unavailable asks for one more try at the next good p
   f.herdr.setDown(true);
   await f.post(f.dispatcher, message("1"));
   expect(f.dispatcher.needsRetry()).toBe(true);
+  expect(f.state.probes).toBe(1); // the service is asked to probe now, after the flag is set
   await f.dispatcher.retryPending(); // still away: this retry fails as unavailable too
   expect(f.dispatcher.needsRetry()).toBe(false);
   // A stale pane is not "unavailable": it asks for nothing.

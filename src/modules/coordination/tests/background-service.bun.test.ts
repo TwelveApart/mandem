@@ -18,6 +18,8 @@ interface Setup {
   dir?: string;
   herdr?: ReturnType<typeof fakeHerdr>;
   disabled?: boolean;
+  /** How often the service probes Herdr. Default 40 ms; a test that must see one probe at a time makes it long. */
+  probeMs?: number;
   /** Labels the one plain pane. */
   label?: string;
 }
@@ -34,7 +36,7 @@ function service(setup: Setup = {}) {
   herdr.setDown(setup.down ?? false);
   const server = startCoordinationServer({
     databasePath: join(dir, "coord.sqlite"), port: 0,
-    herdr: setup.disabled ? false : { run: herdr.run, runAsync: herdr.runAsync, probeIntervalMs: 40, ...(setup.consumer ? { consumer: setup.consumer } : {}) },
+    herdr: setup.disabled ? false : { run: herdr.run, runAsync: herdr.runAsync, probeIntervalMs: setup.probeMs ?? 40, ...(setup.consumer ? { consumer: setup.consumer } : {}) },
     ...(setup.launching ? { launchConfigPath: config } : {}),
   });
   cleanup.push(async () => { await server.stop(); if (!setup.dir) rmSync(dir, { recursive: true, force: true }); });
@@ -128,7 +130,8 @@ test("a prompt that times out is sent once, shown in health, and not repeated as
 });
 
 test("one slow listing that fails a wake while Herdr is healthy is retried once by the next good probe", async () => {
-  const f = service({ agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }] });
+  const f = service({ agents: [{ paneId: "w1:p1", kind: "codex", status: "idle", name: "eng" }], probeMs: 60_000 }); // only the probe that the failed call asks for runs
+  await f.until(async () => (await f.health()).herdr === "connected");
   await f.post("/sessions/register", { session: "eng", role: "engineer", data: { herdrPaneId: "w1:p1" } });
   f.herdr.setFault({ paneListFailures: 1 }); // the wake's listing fails once; the probe's own listing then works
   await f.post("/messages", { topic: "session:eng", type: "handoff", subject: "#64", sender: "orchestrator" });
@@ -262,6 +265,8 @@ esac
   chmodSync(command, 0o755);
   const deadline = Date.now() + 4000;
   while (!existsSync(prompts) && Date.now() < deadline) await Bun.sleep(30);
+  // A script written a moment ago can fail one exec (ETXTBSY) under load; the next probe recovers, so wait for it rather than sample once.
+  while ((await health()).status !== 200 && Date.now() < deadline) await Bun.sleep(30);
   expect((await health()).status).toBe(200);
   expect(readFileSync(prompts, "utf8").trim()).toBe("w1:p1");
 });
