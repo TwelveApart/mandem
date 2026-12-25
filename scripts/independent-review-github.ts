@@ -2,7 +2,9 @@
 import {
   IndependentReviewError,
   parseCommitStatuses,
+  issueProblem,
   parsePullRequestFacts,
+  type ClosingIssue,
   type CommitStatus,
   type PullRequestFacts,
 } from "../src/modules/architecture-standard/domain/independent-review";
@@ -57,7 +59,7 @@ export function parseJson(text: string, what: string): unknown {
 }
 
 export async function readPullRequest(gh: GhClient, repository: string, pullRequest: number): Promise<PullRequestFacts> {
-  const result = await gh.run(["pr", "view", String(pullRequest), "--repo", repository, "--json", "state,baseRefName,headRefOid"]);
+  const result = await gh.run(["pr", "view", String(pullRequest), "--repo", repository, "--json", "state,baseRefName,headRefOid,title,closingIssuesReferences"]);
   if (result.exitCode !== 0) throw new ReviewCommandError(`could not read pull request ${pullRequest}: ${failure(result)}. Nothing was changed. Try again.`, 2);
   try {
     return parsePullRequestFacts(parseJson(result.output, "the pull request"));
@@ -77,4 +79,37 @@ export async function readStatuses(gh: GhClient, repository: string, head: strin
     if (error instanceof IndependentReviewError) throw new ReviewCommandError(`${error.message}. Nothing was changed. Try again.`, 2);
     throw error;
   }
+}
+
+/** True when GitHub says the thing is not there (404) or was deleted for good (410), so asking again cannot help. */
+function gone(result: GhResult): boolean {
+  return /\b(404|410)\b|Not Found|Gone\b/u.test(failure(result));
+}
+
+/** Reads the body of a review comment, and refuses a comment that belongs to another pull request. */
+export async function readReviewComment(gh: GhClient, repository: string, pullRequest: number, commentId: number): Promise<string> {
+  const result = await gh.run(["api", `repos/${repository}/issues/comments/${commentId}`, "-H", apiVersionHeader]);
+  if (result.exitCode !== 0) {
+    if (gone(result)) throw new ReviewCommandError(`the review comment ${commentId} was not found, so it was probably deleted and its findings cannot be read. Record the review again with bun run review:record.`, 1);
+    throw new ReviewCommandError(`could not read the review comment ${commentId}: ${failure(result)}. Nothing was changed. Try again.`, 2);
+  }
+  const comment = parseJson(result.output, "the review comment");
+  const body = typeof comment === "object" && comment !== null && "body" in comment ? comment.body : undefined;
+  const issueUrl = typeof comment === "object" && comment !== null && "issue_url" in comment ? comment.issue_url : undefined;
+  if (typeof body !== "string" || typeof issueUrl !== "string") throw new ReviewCommandError("GitHub returned a review comment with no text or no pull request. Nothing was changed. Try again.", 2);
+  if (!issueUrl.endsWith(`/issues/${pullRequest}`)) {
+    throw new ReviewCommandError(`the review comment ${commentId} belongs to another pull request (${issueUrl}), not pull request ${pullRequest}. Record the review again with bun run review:record.`, 1);
+  }
+  return body;
+}
+
+/** Checks that an issue can hold a finding: it exists, it is an open issue of this repository, and the pull request does not close it. */
+export async function assertIssue(gh: GhClient, repository: string, issue: number, closing: readonly ClosingIssue[]): Promise<void> {
+  const result = await gh.run(["api", `repos/${repository}/issues/${issue}`, "-H", apiVersionHeader]);
+  if (result.exitCode !== 0) {
+    if (gone(result)) throw new ReviewCommandError(`issue ${issue} does not exist in ${repository}, or it was deleted. File an issue, or give another issue that is open.`, 1);
+    throw new ReviewCommandError(`could not read issue ${issue}: ${failure(result)}. Nothing was changed. Try again.`, 2);
+  }
+  const problem = issueProblem(parseJson(result.output, `issue ${issue}`), issue, repository, closing);
+  if (problem) throw new ReviewCommandError(problem, 1);
 }

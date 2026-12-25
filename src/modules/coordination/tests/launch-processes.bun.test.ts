@@ -35,7 +35,7 @@ function world(options: { startDelayMs: number; startLosesName: boolean }) {
   const config = join(dir, "launch.json");
   writeFileSync(config, JSON.stringify({ version: 1, profiles: { builder: { kind: "codex", args: [], timeoutMs: 1000, startMarginMs: 2500 } } }));
   const database = join(dir, "coordination.sqlite");
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}`, FAKE_HERDR_STATE: stateFile, HERDR_ENV: "1", MANDEM_COORD_DB: database };
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}`, FAKE_HERDR_STATE: stateFile, HERDR_BIN_PATH: join(bin, "herdr"), MANDEM_COORD_DB: database };
   async function serve(port: number, db = database) {
     const child = Bun.spawn(["bun", "src/cli/main.ts", "serve", "--db", db, "--port", String(port), "--launch-config", config], { cwd: root, env, stdout: "pipe", stderr: "pipe" });
     processes.push(child);

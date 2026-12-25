@@ -9,13 +9,19 @@ import { fakeGithub } from "./fake-github";
 import { recordReview, reviewFromArguments } from "./record-review";
 
 const head = "a".repeat(40);
+/** A report in the shared skill's form, with the body that the test gives it. */
+function report(verdict = "clean", body = "No findings.\n", reviewed = head): string {
+  return `Verdict: ${verdict}\nReviewed: ${reviewed}\nReview: first\n\n${body}`;
+}
+const minor = "1. the message names no file\n   Severity: minor\n   Evidence: proved\n   Counts: yes\n   Location: scripts/x.ts:12\n   Consequence: a reader cannot find the file\n   Fix: name it\n";
+const major = minor.replace("minor", "major");
 let directory: string;
 let reviewFile: string;
 
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), "mandem-review-"));
   reviewFile = join(directory, "review.md");
-  await writeFile(reviewFile, "No findings.\n");
+  await writeFile(reviewFile, report());
 });
 afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
@@ -26,7 +32,6 @@ const flags = (overrides: Record<string, string> = {}): string[] => {
     "--repository": "TwelveApart/mandem",
     "--pull-request": "65",
     "--head": head,
-    "--verdict": "clean",
     "--reviewer-session": "reviewer-65",
     "--review-file": reviewFile,
     ...overrides,
@@ -49,20 +54,59 @@ describe("record review", () => {
     expect(result.commentUrl).toBe("https://github.com/TwelveApart/mandem/pull/65#issuecomment-9001");
     const [comment] = posted(github, "comments");
     const [status] = posted(github, "statuses");
-    expect(comment?.input).toMatchObject({ body: expect.stringContaining(sha256("No findings.\n")) });
+    expect(comment?.input).toMatchObject({ body: expect.stringContaining(sha256(report())) });
     expect(status?.input).toEqual({
       state: "success",
       context: "independent-review",
-      description: "Independent review: no must-fix findings",
+      description: "Independent review: no blocking findings",
       target_url: "https://github.com/TwelveApart/mandem/pull/65#issuecomment-9001",
     });
     expect(github.calls.find((call) => (call.arguments_[1] ?? "").includes("/statuses/"))?.arguments_[1]).toBe(`repos/TwelveApart/mandem/statuses/${head}`);
   });
 
-  it("posts a failure status for changes-required", async () => {
+  it("derives a failure status from a major finding that counts, and a success status from a minor one with the count to file", async () => {
+    const blocked = fakeGithub(head);
+    await writeFile(reviewFile, report("changes-required", major));
+    await recordReview(await reviewFromArguments(flags()), blocked.client);
+    expect(posted(blocked, "statuses")[0]?.input).toMatchObject({ state: "failure", description: "Independent review: changes required" });
+    const minorOnly = fakeGithub(head);
+    await writeFile(reviewFile, report("clean", minor));
+    await recordReview(await reviewFromArguments(flags()), minorOnly.client);
+    expect(posted(minorOnly, "statuses")[0]?.input).toMatchObject({ state: "success", description: "Independent review: no blocking findings, 1 to file" });
+    expect(posted(minorOnly, "comments")[0]?.input).toMatchObject({ body: expect.stringContaining("Review format: typed-1\nFindings needing an issue: 1\n") });
+  });
+
+  it("has no --verdict flag: the verdict is derived, so nobody can choose one", async () => {
+    await expect(reviewFromArguments(flags({ "--verdict": "clean" }))).rejects.toThrow(/unknown flag/u);
+  });
+
+  it("refuses a report whose verdict disagrees with its findings, and posts nothing", async () => {
+    for (const [verdict, body, message] of [["clean", major, /finding 1.*major.*changes-required/u], ["changes-required", minor, /no finding that counts.*clean/u]] as const) {
+      const github = fakeGithub(head);
+      await writeFile(reviewFile, report(verdict, body));
+      await expect(recordReview(await reviewFromArguments(flags()), github.client)).rejects.toThrow(message);
+      expect(github.calls).toEqual([]);
+    }
+  });
+
+  it("refuses Reviewed: none, a report for another commit, and a malformed report, before any GitHub call", async () => {
+    for (const [text, message] of [
+      [report("clean", "No findings.\n", "none"), /Reviewed: none/u],
+      [report("clean", "No findings.\n", "c".repeat(40)), /reviewed c{40}, but --head/u],
+      ["Looks fine. Clean.\n", /not in the required form \(line 1\)/u],
+    ] as const) {
+      const github = fakeGithub(head);
+      await writeFile(reviewFile, text);
+      await expect(recordReview(await reviewFromArguments(flags()), github.client)).rejects.toThrow(message);
+      expect(github.calls).toEqual([]);
+    }
+  });
+
+  it("records a blocker that does not count as clean, so that the merge asks for its issue", async () => {
     const github = fakeGithub(head);
-    await recordReview(await reviewFromArguments(flags({ "--verdict": "changes-required" })), github.client);
-    expect(posted(github, "statuses")[0]?.input).toMatchObject({ state: "failure" });
+    await writeFile(reviewFile, report("clean", `${major.replace("major", "blocker").replace("Counts: yes", "Counts: no\n   Counts reason: it was there before")}\nAutomated staff engineer review. Checks run: none.\n`));
+    await recordReview(await reviewFromArguments(flags()), github.client);
+    expect(posted(github, "statuses")[0]?.input).toMatchObject({ state: "success", description: "Independent review: no blocking findings, 1 to file" });
   });
 
   it("refuses a reviewer who is an author, ignoring case, before any GitHub call", async () => {
@@ -73,7 +117,7 @@ describe("record review", () => {
   });
 
   it("refuses an empty author list, a missing review file and an empty review file", async () => {
-    const none = await reviewFromArguments(flags().slice(0, 12));
+    const none = await reviewFromArguments(flags().slice(0, 10));
     await expect(recordReview(none, fakeGithub(head).client)).rejects.toThrow(/author/u);
     await expect(reviewFromArguments(flags({ "--review-file": join(directory, "missing.md") }))).rejects.toThrow(/cannot read the review file/u);
     await writeFile(reviewFile, " \n");
@@ -120,7 +164,7 @@ describe("record review", () => {
   });
 
   it("refuses review text too long for a comment", async () => {
-    await writeFile(reviewFile, "x".repeat(70000));
+    await writeFile(reviewFile, report("clean", `No findings.\n\n${"x".repeat(70000)}`));
     const github = fakeGithub(head);
     await expect(recordReview(await reviewFromArguments(flags()), github.client)).rejects.toThrow(/too long/u);
     expect(github.calls.filter((call) => call.arguments_[0] === "api")).toEqual([]);

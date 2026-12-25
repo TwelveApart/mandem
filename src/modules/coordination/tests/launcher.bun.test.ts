@@ -13,12 +13,12 @@ const request = (extra: Partial<LaunchRequest> = {}): LaunchRequest => ({
 
 const defaultPanes = [{ paneId: "w4:p1", cwd: "/work/a" }, { paneId: "w5:p1", cwd: "/work/b" }, { paneId: "w6:p1", cwd: "/work/a" }];
 
-function setup(agents: readonly FakeAgent[] = [], panes: readonly { paneId: string; label?: string; cwd?: string }[] = defaultPanes, malformed: { panes?: unknown[]; agents?: unknown[] } = {}) {
+function setup(agents: readonly FakeAgent[] = [], panes: readonly { paneId: string; label?: string; cwd?: string }[] = defaultPanes, malformed: { panes?: unknown[]; agents?: unknown[] } = {}, consumer?: string) {
   const db = new Database(":memory:");
   let time = Date.parse("2026-12-23T00:00:00Z");
   const store = createSqliteLaunchStore(db, () => new Date(time));
   const herdr = fakeHerdr(agents, panes, malformed);
-  const io = createHerdrPaneIo({ run: herdr.run, runAsync: herdr.runAsync });
+  const io = createHerdrPaneIo({ run: herdr.run, runAsync: herdr.runAsync, ...(consumer ? { consumer } : {}) });
   const registered: { session: string; role: string; pane: string; data?: Record<string, unknown> }[] = [];
   /** The registry as the service sees it: one entry per session, last write wins. */
   const registry = new Map<string, { session: string; stream?: string; paneId?: string }>();
@@ -76,7 +76,7 @@ test("every check that can refuse leaves no row, no start and no registration", 
   await expect(f.launcher.launch(request({ session: "Builder_A" }))).rejects.toThrow(/session name/u);
   await expect(f.launcher.launch(request({ session: `x${"a".repeat(32)}` }))).rejects.toThrow(/session name/u);
   await expect(f.launcher.launch(request({ pane: "w6:p1" }))).rejects.toThrow(/folder of pane w6:p1 is \/elsewhere, not \/work\/a/u);
-  await expect(f.launcher.launch(request({ pane: "w7:p1" }))).rejects.toThrow(/labelled mandem:other/u);
+  await expect(f.launcher.launch(request({ pane: "w7:p1" }))).rejects.toThrow(/labelled for the session other/u);
   await expect(f.launcher.launch(request({ session: "taken" }))).rejects.toThrow(/live agent named taken/u);
   await expect(f.launcher.launch(request({ pane: "w9:p1" }))).rejects.toThrow(/already has a live agent/u);
   expect(await f.store.list()).toEqual([]);
@@ -87,9 +87,9 @@ test("every check that can refuse leaves no row, no start and no registration", 
 test("a registered session with a live agent holds its stream and its name, however it was started and whatever the agent is called", async () => {
   const f = setup([{ paneId: "w9:p1", kind: "codex", status: "working" }, { paneId: "w9:p2", kind: "codex", status: "working", name: "unregistered-pane" }]);
   f.registry.set("old", { session: "old", stream: "issue:1", paneId: "w9:p1" }); // registered by hand, never launched through Mandem
-  await expect(f.launcher.launch(request({ session: "new" }))).rejects.toThrow(/session old is registered on stream issue:1.*live agent in pane w9:p1.*end that agent in pane w9:p1/su);
+  await expect(f.launcher.launch(request({ session: "new" }))).rejects.toThrow(/session old is registered on stream issue:1 to pane w9:p1, where a live agent with no name is running.*end it in pane w9:p1.*register old again with its correct pane or stream/su);
   f.registry.set("builder-a", { session: "builder-a", stream: "issue:9", paneId: "w9:p1" }); // the same session, now on another stream
-  await expect(f.launcher.launch(request({ stream: "issue:2" }))).rejects.toThrow(/session builder-a is registered on stream issue:9.*live agent in pane w9:p1/su);
+  await expect(f.launcher.launch(request({ stream: "issue:2" }))).rejects.toThrow(/session builder-a is registered on stream issue:9 to pane w9:p1, where a live agent with no name is running/su);
   f.registry.set("nopane", { session: "nopane", stream: "issue:3" }); // no registered pane: judged by name
   f.herdr.addAgent({ paneId: "w9:p3", kind: "claude", status: "idle", name: "nopane" });
   await expect(f.launcher.launch(request({ session: "new", stream: "issue:3" }))).rejects.toThrow(/session nopane is registered on stream issue:3.*live agent named nopane in pane w9:p3/su);
@@ -333,4 +333,121 @@ test("launch and release refuse when Herdr's listing holds a record that cannot 
     policy: { async prepare() { throw new Error("unused"); } }, registry: { validate() { /* unused */ }, async registrations() { return []; }, async register() { /* unused */ }, async clearPane() { /* unused */ } } });
   await expect(h.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(/cannot be read/u);
   expect((await g.store.get("builder-a"))?.state).toBe("uncertain");
+});
+
+test("a hand registration with a stale pane still holds its stream when a live agent has its name, and names the agent really in the pane", async () => {
+  const f = setup([{ paneId: "w9:p2", kind: "codex", status: "working", name: "old" }, { paneId: "w9:p1", kind: "claude", status: "working", name: "stranger" }]);
+  f.registry.set("old", { session: "old", stream: "issue:1", paneId: "w9:p7" }); // a stale pane ID with no agent
+  await expect(f.launcher.launch(request({ session: "new" }))).rejects.toThrow(/session old is registered on stream issue:1 and has a live agent named old in pane w9:p2/u);
+  f.registry.set("old", { session: "old", stream: "issue:1", paneId: "w9:p1" }); // its pane now holds another agent
+  const refusal = await f.launcher.launch(request({ session: "new" })).then(() => "", (error: Error) => error.message);
+  expect(refusal).toMatch(/where a live agent named stranger is running/u);
+  expect(refusal).toMatch(/end it in pane w9:p1/u);
+  expect(refusal).toMatch(/register old again with its correct pane or stream/u);
+});
+
+test("a stale registration whose pane another open launch now holds does not hold its stream, and its agent is not counted", async () => {
+  const f = setup();
+  await f.launcher.launch(request({ session: "builder-b", stream: "issue:2", pane: "w5:p1", worktree: "/work/b" }));
+  f.registry.set("old", { session: "old", stream: "issue:1", paneId: "w5:p1" }); // builder-b's agent now sits where old once was
+  const row = await f.launcher.launch(request());
+  expect(row.state).toBe("confirmed");
+  expect(f.herdr.starts).toHaveLength(2);
+});
+
+test("an open launch row on a pane is no proof that the agent there is the launch's: a hand-started agent in it holds its stream", async () => {
+  for (const name of [undefined, "hand"]) {
+    const f = setup();
+    await f.launcher.launch(request({ session: "old-b", stream: "issue:2", pane: "w5:p1", worktree: "/work/b" }));
+    const agent = f.herdr.agents.find((candidate) => candidate.paneId === "w5:p1");
+    if (agent) { if (name) agent.name = name; else delete agent.name; } // the launched agent ended; a person started another there
+    f.registry.set("hand-a", { session: "hand-a", stream: "issue:1", paneId: "w5:p1" });
+    const refusal = await f.launcher.launch(request({ session: "new-c" })).then(() => "", (error: Error) => error.message);
+    expect(refusal, `agent name ${name ?? "none"}`).toMatch(/session hand-a is registered on stream issue:1 to pane w5:p1, where a live agent/u);
+    expect(refusal).toMatch(/register hand-a again with its correct pane or stream/u);
+    expect(f.herdr.starts).toHaveLength(1);
+  }
+});
+
+test("release refuses a starting launch before it reads Herdr, and moves only from the state it read", async () => {
+  const f = setup();
+  const deadlineAt = "2026-12-23T00:01:30.000Z";
+  await f.store.reserve({ session: "builder-a", stream: "issue:1", pane: "w4:p1", kind: "codex", role: "engineer", profile: "codex-builder", worktree: "/work/a", briefFile: "/work/a/brief.md", reservedAt: "2026-12-23T00:00:00.000Z", deadlineAt });
+  f.advance(afterDeadline);
+  const callsBefore = f.herdr.calls.length;
+  await expect(f.launcher.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(/launch for builder-a is starting; wait for it/u);
+  expect(f.herdr.calls.length).toBe(callsBefore);
+  // A launch that was uncertain when read, and is confirmed by the time release moves it, is not released.
+  const row = await f.store.get("builder-a");
+  await f.store.move(row?.id ?? 0, ["starting"], "uncertain", "test");
+  const io = createHerdrPaneIo({ run: f.herdr.run, runAsync: f.herdr.runAsync });
+  const racing = createLauncher({ store: f.store, herdr: { ...io, readServer: async () => { await f.store.move(row?.id ?? 0, ["uncertain"], "confirmed"); return io.readServer(); } }, now: () => new Date(Date.parse("2026-12-23T00:05:00Z")),
+    policy: { async prepare() { throw new Error("unused"); } }, registry: { validate() { /* unused */ }, async registrations() { return []; }, async register() { /* unused */ }, async clearPane() { /* unused */ } } });
+  await expect(racing.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(/cannot be released/u);
+  expect((await f.store.get("builder-a"))?.state).toBe("confirmed");
+});
+
+test("a pane with a blank mandem: label does not stop a launch or a release", async () => {
+  const f = setup([], [...defaultPanes, { paneId: "w8:p1", label: "mandem: " }]);
+  const row = await f.launcher.launch(request());
+  expect(row.state).toBe("confirmed");
+  f.herdr.run(["pane", "close", "w4:p1"]);
+  expect((await f.launcher.release("builder-a", { confirmNoAgent: true })).state).toBe("released");
+});
+
+/** The service is named, so every old `mandem:` pane is foreign to it: a live agent there must still count as running. */
+const foreignWay = /labelled mandem:eng-a.*relabel the pane.*or end the agent/su;
+
+test("a launch, recover and release read a live agent in a foreign-labelled pane as running, never as an empty pane", async () => {
+  const f = setup([], defaultPanes, {}, "alpha");
+  await f.launcher.launch(request());
+  const agent = f.herdr.agents.find((candidate) => candidate.paneId === "w4:p1");
+  if (agent) agent.label = "mandem:eng-a"; // a person labelled the pane after the launch, or the service was named after it
+  const recovered = await f.launcher.recover("builder-a");
+  expect(recovered.reason).toMatch(foreignWay);
+  expect(recovered.reason).not.toMatch(/is empty/u);
+  await expect(f.launcher.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(foreignWay);
+  expect((await f.store.get("builder-a"))?.state).toBe("confirmed");
+});
+
+test("an uncertain launch whose pane holds an agent with a foreign label is not recovered as empty and is not released", async () => {
+  const f = setup([], defaultPanes, {}, "alpha");
+  f.start("fails");
+  await f.launcher.launch(request()).catch(() => undefined);
+  f.herdr.addAgent({ paneId: "w4:p1", kind: "codex", status: "idle", name: "builder-a", label: "mandem:eng-a", cwd: "/work/a" });
+  const recovered = await f.launcher.recover("builder-a");
+  expect(recovered.adopted).toBe(false);
+  expect(recovered.reason).toMatch(foreignWay);
+  f.advance(afterDeadline);
+  await expect(f.launcher.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(foreignWay);
+});
+
+test("release refuses when an agent that has the session's name runs in another pane with a foreign label", async () => {
+  const f = setup([], defaultPanes, {}, "alpha");
+  f.start("fails");
+  await f.launcher.launch(request()).catch(() => undefined);
+  f.advance(afterDeadline);
+  f.herdr.addAgent({ paneId: "w9:p1", kind: "codex", status: "idle", name: "builder-a", label: "mandem:eng-a", cwd: "/elsewhere" });
+  await expect(f.launcher.release("builder-a", { confirmNoAgent: true })).rejects.toThrow(/named builder-a.*pane w9:p1.*labelled mandem:eng-a.*rename or end the agent/su);
+});
+
+test("a registered session whose live agent sits in a foreign-labelled pane still holds its stream, and so does a live agent that has its name there", async () => {
+  const f = setup([{ paneId: "w9:p2", kind: "codex", status: "working", name: "old", label: "mandem:old" }], defaultPanes, {}, "alpha");
+  f.registry.set("old", { session: "old", stream: "issue:1", paneId: "w9:p2" });
+  await expect(f.launcher.launch(request({ session: "new" }))).rejects.toThrow(/session old is registered on stream issue:1 to pane w9:p2.*labelled mandem:old.*relabel the pane.*or end the agent/su);
+  f.registry.set("old", { session: "old", stream: "issue:1", paneId: "w9:p7" }); // a stale pane ID, the agent has the name
+  await expect(f.launcher.launch(request({ session: "new" }))).rejects.toThrow(/live agent named old in pane w9:p2.*labelled mandem:old.*rename or end the agent/su);
+  expect(f.herdr.starts).toHaveLength(0);
+});
+
+test("the refusal for a foreign pane says how a person gets out, when the consumer that owns the label no longer runs", async () => {
+  const f = setup([], [{ paneId: "w4:p1", cwd: "/work/a", label: "mandem:other" }], {}, "alpha");
+  await expect(f.launcher.launch(request())).rejects.toThrow(/mandem:other.*owns.*relabel or close the pane in Herdr/su);
+});
+
+test("when the agent's name is what blocks a launch, the message says rename or end the agent, and not relabel the pane", async () => {
+  const f = setup([{ paneId: "w9:p2", kind: "codex", status: "working", name: "builder-a", label: "mandem:other" }], defaultPanes, {}, "alpha");
+  const refusal = await f.launcher.launch(request()).then(() => "", (error: Error) => error.message);
+  expect(refusal).toMatch(/named builder-a already exists.*labelled mandem:other.*rename or end the agent/su);
+  expect(refusal).not.toMatch(/relabel/u);
 });

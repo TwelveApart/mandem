@@ -10,6 +10,7 @@ import {
   type ReviewInput,
   type ReviewVerdict,
 } from "../src/modules/architecture-standard/domain/independent-review";
+import { deriveVerdict, findingsNeedingIssues, parseReviewReport } from "../src/modules/architecture-standard/domain/review-report";
 import { sha256 } from "./check-approval";
 import {
   ReviewCommandError,
@@ -23,13 +24,14 @@ import {
   type GhClient,
 } from "./independent-review-github";
 
-export interface ReviewRequest extends ReviewInput {
+/** What the command line gives. The report is read from the review text, and the verdict follows from its findings. */
+export interface ReviewRequest extends Omit<ReviewInput, "report"> {
   readonly repository: string;
   readonly pullRequest: number;
 }
 
 const maxCommentLength = 65000;
-const singleFlags = ["--repository", "--pull-request", "--head", "--verdict", "--reviewer-session", "--reviewer-model", "--review-file"];
+const singleFlags = ["--repository", "--pull-request", "--head", "--reviewer-session", "--reviewer-model", "--review-file"];
 
 export async function reviewFromArguments(arguments_: readonly string[]): Promise<ReviewRequest> {
   const single = new Map<string, string>();
@@ -58,11 +60,10 @@ export async function reviewFromArguments(arguments_: readonly string[]): Promis
     repository: required("--repository"),
     pullRequest: Number(required("--pull-request")),
     head: required("--head"),
-    verdict: required("--verdict") as ReviewVerdict,
     authorSessions: authors,
     reviewerSession: required("--reviewer-session"),
     reviewerModel: single.get("--reviewer-model") ?? null,
-    reviewText,
+    reviewText: reviewText.replace(/\r\n/gu, "\n"),
   };
 }
 
@@ -80,19 +81,24 @@ async function post(gh: GhClient, path: string, body: unknown): Promise<{ readon
 
 /**
  * Posts the review text as a comment that names the head, reviewer, authors and digest, then posts the status
- * that links to it. The status is the only record the merge command reads. No status is posted when the
- * comment fails, and nothing is posted unless the head is the pull request's current head.
+ * that links to it. The merge command reads the status, then the report in the comment that the status links to, so
+ * the comment must stay as it was posted. No status is posted when the comment fails, and nothing is posted unless the
+ * head is the pull request's current head.
  */
-export async function recordReview(request: ReviewRequest, gh: GhClient): Promise<{ readonly commentUrl: string }> {
+export async function recordReview(request: ReviewRequest, gh: GhClient): Promise<{ readonly commentUrl: string; readonly verdict: ReviewVerdict }> {
+  let input: ReviewInput;
   try {
     assertRepository(request.repository);
     assertPullRequestNumber(request.pullRequest);
-    assertReviewInput(request);
+    if (request.reviewText.trim() === "") throw new IndependentReviewError("the review text is empty");
+    input = { ...request, report: parseReviewReport(request.reviewText) };
+    assertReviewInput(input);
   } catch (error: unknown) {
     if (error instanceof IndependentReviewError) throw new ReviewCommandError(error.message, 1);
     throw error;
   }
-  const body = reviewComment(request, sha256(request.reviewText));
+  const verdict = deriveVerdict(input.report.findings);
+  const body = reviewComment(input, sha256(request.reviewText));
   if (body.length > maxCommentLength) {
     throw new ReviewCommandError(`the review is too long for a pull-request comment (${body.length} characters, at most ${maxCommentLength}). Shorten it and run the command again.`, 1);
   }
@@ -106,18 +112,18 @@ export async function recordReview(request: ReviewRequest, gh: GhClient): Promis
   const parsed = parseJson(comment.output, "the comment");
   const commentUrl = typeof parsed === "object" && parsed !== null && "html_url" in parsed && typeof parsed.html_url === "string" ? parsed.html_url : undefined;
   if (!commentUrl) throw new ReviewCommandError("GitHub accepted the comment but returned no link. No status was posted. Check the pull request for a duplicate comment, then run the command again.", 2);
-  const status = await post(gh, `repos/${request.repository}/statuses/${request.head}`, reviewStatusFor(request.verdict, commentUrl));
+  const status = await post(gh, `repos/${request.repository}/statuses/${request.head}`, reviewStatusFor(verdict, commentUrl, findingsNeedingIssues(input.report.findings).length));
   if (!status.ok) {
     throw new ReviewCommandError(`the review comment was posted at ${commentUrl}, but the status failed: ${status.reason}. No verdict is recorded. Run the command again.`, 2);
   }
-  return { commentUrl };
+  return { commentUrl, verdict };
 }
 
 if (import.meta.main) {
   try {
     const request = await reviewFromArguments(Bun.argv.slice(2));
-    const { commentUrl } = await recordReview(request, ghCommand);
-    console.log(`Recorded a ${request.verdict} review of ${request.head}: ${commentUrl}`);
+    const { commentUrl, verdict } = await recordReview(request, ghCommand);
+    console.log(`Recorded a ${verdict} review of ${request.head}: ${commentUrl}`);
   } catch (error: unknown) {
     console.error(`review record failed: ${error instanceof Error ? error.message : "unexpected error"}`);
     process.exitCode = error instanceof ReviewCommandError ? error.exitCode : 2;

@@ -1,5 +1,5 @@
 /** @fileoverview Launch states, the moves between them, and the pure rules that keep one launch from becoming two. */
-import type { LiveServer } from "./live-agents";
+import { agentInPane, agentNamed, foreignNote, type LiveServer } from "./live-agents";
 
 export const launchStates = ["starting", "confirmed", "uncertain", "released"] as const;
 export type LaunchState = (typeof launchStates)[number];
@@ -96,15 +96,24 @@ export function endAgentThenRelease(pane: string): string {
   return `end the agent in pane ${pane}, then release the launch`;
 }
 
-/** The first registered session on the stream (or with the requested name) whose agent is live, as a refusal. */
-function registeredLive(registrations: readonly Registration[], server: LiveServer): string | undefined {
+/**
+ * The first registered session on the stream (or with the requested name) whose agent is live, as a refusal.
+ * An agent in the registered pane counts unless another session's open launch holds that pane and the agent has
+ * that launch's session name, which a confirmed launch gives it: then the registration is stale and the agent there
+ * is not this session's. Any other agent there counts. A live agent with the session's name counts wherever it is. Both ways out are offered, because a stale registration can be right to refuse too.
+ */
+function registeredLive(registrations: readonly Registration[], server: LiveServer, open: readonly LaunchRow[]): string | undefined {
   for (const entry of registrations) {
     const on = entry.stream === undefined ? "" : ` on stream ${entry.stream}`;
-    if (entry.paneId !== undefined && server.agents.some((agent) => agent.paneId === entry.paneId)) {
-      return `The session ${entry.session} is registered${on} and has a live agent in pane ${entry.paneId}; end that agent in pane ${entry.paneId} first`;
+    const inPane = entry.paneId === undefined ? undefined : agentInPane(server, entry.paneId);
+    // An open launch on a pane vouches only for an agent that has the launch's own session name, which a confirmed launch gives it.
+    const vouched = inPane !== undefined && open.some((launch) => launch.pane === entry.paneId && launch.session !== entry.session && inPane.name === launch.session);
+    if (inPane && !vouched) {
+      const who = inPane.name === undefined ? "with no name" : `named ${inPane.name}`;
+      return `The session ${entry.session} is registered${on} to pane ${entry.paneId}, where a live agent ${who} is running. If it is ${entry.session}'s agent, end it in pane ${entry.paneId}; if the registration is stale, register ${entry.session} again with its correct pane or stream. Then launch again.${foreignNote(inPane)}`;
     }
-    const named = entry.paneId === undefined ? server.agents.find((agent) => agent.name === entry.session) : undefined;
-    if (named) return `The session ${entry.session} is registered${on} and has a live agent named ${entry.session} in pane ${named.paneId}; end that agent in pane ${named.paneId} first`;
+    const named = agentNamed(server, entry.session);
+    if (named) return `The session ${entry.session} is registered${on} and has a live agent named ${entry.session} in pane ${named.paneId}; end that agent in pane ${named.paneId}, or register ${entry.session} again with its correct pane or stream, then launch again.${foreignNote(named, "name")}`;
   }
   return undefined;
 }
@@ -119,24 +128,28 @@ export function refusalBeforeReserve(
   server: LiveServer,
   pane: PaneFacts | undefined,
   registrations: readonly Registration[],
+  open: readonly LaunchRow[] = [],
 ): string | undefined {
   if (server.unreadable && server.unreadable.length > 0) return unreadableMessage(server.unreadable);
   if (!pane) return `Pane ${request.pane} does not exist; the consumer creates the pane before it launches`;
   if (pane.folder !== undefined && pane.folder !== spec.worktree) {
     return `The folder of pane ${request.pane} is ${pane.folder}, not ${spec.worktree}; open the pane in the worktree before launching`;
   }
+  const foreign = server.foreignPanes?.find((candidate) => candidate.paneId === request.pane);
+  if (foreign) return `Pane ${request.pane} is labelled ${foreign.label}, which ${foreign.consumer === undefined ? "the unnamed consumer" : `the consumer ${foreign.consumer}`} owns, not this service; use another pane. If that consumer no longer runs, a person can relabel or close the pane in Herdr`;
   for (const [label, panes] of Object.entries(server.owned)) {
     if (label !== request.session && panes.includes(request.pane)) {
-      return `Pane ${request.pane} is labelled mandem:${label}, so Herdr would name its agent ${label}, not ${request.session}; use another pane`;
+      return `Pane ${request.pane} is labelled for the session ${label}, so Mandem would name its agent ${label}, not ${request.session}; use another pane`;
     }
   }
-  if (server.agents.some((agent) => agent.name === request.session)) {
-    return `A live agent named ${request.session} already exists; inspect it before launching`;
+  const sameName = agentNamed(server, request.session);
+  if (sameName) {
+    return `A live agent named ${request.session} already exists; inspect it before launching${foreignNote(sameName, "name") && "."}${foreignNote(sameName, "name")}`;
   }
-  if (server.agents.some((agent) => agent.paneId === request.pane)) {
+  if (agentInPane(server, request.pane)) {
     return `Pane ${request.pane} already has a live agent; inspect it before launching`;
   }
-  return registeredLive(registrations, server);
+  return registeredLive(registrations, server, open);
 }
 
 function unreadableMessage(unreadable: readonly string[]): string {
@@ -168,7 +181,12 @@ export type Recovery =
  */
 export function recoveryFor(row: LaunchRow, server: LiveServer): Recovery {
   const agent = server.agents.find((candidate) => candidate.paneId === row.pane);
-  if (!agent) return { kind: "wait", empty: true, reason: `Pane ${row.pane} has no agent` };
+  if (!agent) {
+    const elsewhere = agentInPane(server, row.pane);
+    // An agent in a pane that another consumer owns is not ours to adopt, and the pane is not empty.
+    if (elsewhere) return { kind: "wait", reason: `Pane ${row.pane} holds a live agent, so it is not empty and this service cannot adopt it.${foreignNote(elsewhere)}, then recover again` };
+    return { kind: "wait", empty: true, reason: `Pane ${row.pane} has no agent` };
+  }
   if (agent.name !== undefined && agent.name !== row.session) {
     return { kind: "wait", reason: `Pane ${row.pane} holds an agent named ${agent.name}, not ${row.session}, so it is not the one this launch started; ${endAgentThenRelease(row.pane)}` };
   }
@@ -191,10 +209,11 @@ export function releaseProblem(row: LaunchRow, server: LiveServer, now: Date): s
   if (row.state === "uncertain" && now.getTime() < deadline) {
     return `The launch for ${row.session} cannot be released before ${row.deadlineAt}: its start may still be running, and an empty pane proves nothing yet`;
   }
-  if (server.agents.some((agent) => agent.paneId === row.pane)) {
-    return `An agent is running in pane ${row.pane}; recover the launch if it is the launched agent, otherwise ${endAgentThenRelease(row.pane)}`;
+  const inPane = agentInPane(server, row.pane);
+  if (inPane) {
+    return `An agent is running in pane ${row.pane}; recover the launch if it is the launched agent, otherwise ${endAgentThenRelease(row.pane)}.${foreignNote(inPane)}`;
   }
-  const named = server.agents.find((agent) => agent.name === row.session);
-  if (named) return `A live agent named ${row.session} is running in pane ${named.paneId}, not in the launch's pane; ${endAgentThenRelease(named.paneId)}`;
+  const named = agentNamed(server, row.session);
+  if (named) return `A live agent named ${row.session} is running in pane ${named.paneId}, not in the launch's pane; ${endAgentThenRelease(named.paneId)}.${foreignNote(named, "name")}`;
   return undefined;
 }

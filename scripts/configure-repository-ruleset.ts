@@ -1,8 +1,13 @@
 /** @fileoverview Creates, updates, and verifies Mandem's GitHub repository ruleset. */
+import { reviewContext } from "../src/modules/architecture-standard/domain/independent-review";
 import { assertRulesetApproval } from "./check-approval";
 
 const apiVersion = "X-GitHub-Api-Version: 2026-03-10";
-const repository = "repos/BrandonJF/mandem";
+/**
+ * The repository's current name. GitHub answers a request to the old name, `BrandonJF/mandem`, with a redirect. A read
+ * follows it, but a write whose body comes from standard input may not, so every call uses the current name.
+ */
+const repository = "repos/TwelveApart/mandem";
 
 export const repositoryRuleset = {
   name: "mandem-repository-quality",
@@ -26,7 +31,9 @@ export const repositoryRuleset = {
       type: "required_status_checks",
       parameters: {
         do_not_enforce_on_create: false,
-        required_status_checks: [{ context: "repository-quality" }],
+        // A merge needs the quality check and a review verdict (`bun run review:record`) on the exact head. With
+        // strict checks, a head that changes (for example after `main` moves) needs its own review status again.
+        required_status_checks: [{ context: "repository-quality" }, { context: reviewContext }],
         strict_required_status_checks_policy: true,
       },
     },
@@ -75,17 +82,78 @@ function parseRulesetStream(output: string): readonly RemoteRuleset[] {
   return lines.length === 0 ? [] : parseRulesets(`[${lines.join(",")}]`);
 }
 
-function conforms(value: RemoteRuleset): boolean {
-  const definition = {
+function shown(value: unknown): string {
+  if (value === undefined) return "nothing";
+  const text = JSON.stringify(value);
+  return text.length > 100 ? `${text.slice(0, 97)}...` : text;
+}
+
+/** Lists each path at which the value differs from the wanted one, with what GitHub has and what is wanted. */
+function compare(path: string, found: unknown, wanted: unknown): readonly string[] {
+  if (stableJson(found) === stableJson(wanted)) return [];
+  const isList = Array.isArray(found) && Array.isArray(wanted);
+  const isObject = typeof found === "object" && found !== null && typeof wanted === "object" && wanted !== null && !Array.isArray(found) && !Array.isArray(wanted);
+  if (isList) {
+    const length = Math.max(found.length, wanted.length);
+    return Array.from({ length }, (_, index) => compare(`${path}[${index}]`, found[index], wanted[index])).flat();
+  }
+  if (isObject) {
+    const foundEntries = found as Record<string, unknown>;
+    const wantedEntries = wanted as Record<string, unknown>;
+    const names = [...new Set([...Object.keys(foundEntries), ...Object.keys(wantedEntries)])].sort();
+    return names.flatMap((name) => compare(path === "" ? name : `${path}.${name}`, foundEntries[name], wantedEntries[name]));
+  }
+  return [`  ${path}: GitHub has ${shown(found)}, wanted ${shown(wanted)}`];
+}
+
+/** Compares the rules by their type, so a missing or extra rule is named and the others are not compared with the wrong one. */
+function compareRules(found: unknown, wanted: readonly unknown[]): readonly string[] {
+  if (!Array.isArray(found)) return [`  rules: GitHub has ${shown(found)}, wanted a list of rules`];
+  const typeOf = (rule: unknown): string => (typeof rule === "object" && rule !== null && typeof (rule as { type?: unknown }).type === "string" ? (rule as { type: string }).type : "(no type)");
+  const wantedTypes = wanted.map(typeOf);
+  const lines: string[] = [];
+  for (const type of new Set([...found.map(typeOf), ...wantedTypes])) {
+    const have = found.filter((rule) => typeOf(rule) === type);
+    const want = wanted.filter((rule) => typeOf(rule) === type);
+    if (have.length === 0) lines.push(`  rule \`${type}\` is missing`);
+    else if (want.length === 0) lines.push(`  rule \`${type}\` is not wanted, but GitHub has it`);
+    else if (have.length > 1) lines.push(`  rule \`${type}\` appears ${have.length} times, wanted once`);
+    else lines.push(...compare(`rules.${type}`, have[0], want[0]));
+  }
+  return lines;
+}
+
+/** The paths at which the ruleset on GitHub differs from `repositoryRuleset`, empty when it conforms. */
+function differences(value: RemoteRuleset): readonly string[] {
+  const { rules: wantedRules, ...wantedRest } = repositoryRuleset;
+  const found = {
     name: value.name,
     target: value.target,
     enforcement: value.enforcement,
     bypass_actors: value.bypass_actors,
     conditions: value.conditions,
-    rules: normalizeRules(value.rules),
   };
-  return stableJson(definition) === stableJson(repositoryRuleset);
+  return [...compare("", found, wantedRest), ...compareRules(normalizeRules(value.rules), wantedRules)];
 }
+
+function differenceMessage(lead: string, paths: readonly string[]): string {
+  return `${lead}:\n${paths.join("\n")}`;
+}
+
+/**
+ * Fields that GitHub adds to a pull-request rule when the script does not set them, with the values that mean "off" or
+ * GitHub's own default. The read-back is compared without a field that has exactly this value, so the check does not
+ * call GitHub's own additions a difference (#67). Any other value of these fields, and any field that is not listed
+ * here, is still a difference: a rule loosened by hand is never hidden.
+ */
+const githubPullRequestDefaults: Readonly<Record<string, unknown>> = {
+  required_reviewers: [],
+  dismissal_restriction: { enabled: false, allowed_actors: [] },
+  require_extra_approval_for_unattributed_changes: true,
+};
+
+/** What the script itself sets on the pull-request rule: never dropped from the comparison. */
+const ownPullRequestParameters: Readonly<Record<string, unknown>> = repositoryRuleset.rules.find((rule) => rule.type === "pull_request")?.parameters ?? {};
 
 function normalizeRules(value: unknown): unknown {
   if (!Array.isArray(value)) return value;
@@ -96,8 +164,8 @@ function normalizeRules(value: unknown): unknown {
       return rule;
     }
     const parameters = { ...(record.parameters as Record<string, unknown>) };
-    if (Array.isArray(parameters.required_reviewers) && parameters.required_reviewers.length === 0) {
-      delete parameters.required_reviewers;
+    for (const [name, standard] of Object.entries(githubPullRequestDefaults)) {
+      if (name in parameters && !(name in ownPullRequestParameters) && stableJson(parameters[name]) === stableJson(standard)) delete parameters[name];
     }
     return { ...record, parameters };
   });
@@ -141,15 +209,18 @@ export async function configureRepositoryRuleset(
   const discovered = matches[0];
   const existing = discovered ? await read(gh, discovered.id) : undefined;
   if (mode === "check") {
-    if (!existing || !conforms(existing)) throw new RulesetError(1, "GitHub ruleset differs from mandem-repository-quality");
+    if (!existing) throw new RulesetError(1, "GitHub has no mandem-repository-quality ruleset. Apply it with bun run repository-ruleset:apply.");
+    const paths = differences(existing);
+    if (paths.length > 0) throw new RulesetError(1, differenceMessage("GitHub ruleset differs from mandem-repository-quality", paths));
     return { id: existing.id, changed: false };
   }
-  if (existing && conforms(existing)) return { id: existing.id, changed: false };
+  if (existing && differences(existing).length === 0) return { id: existing.id, changed: false };
   const target = existing ? `${repository}/rulesets/${existing.id}` : `${repository}/rulesets`;
   const result = await gh.run(["api", "--method", existing ? "PUT" : "POST", target, "-H", apiVersion, "--input", "-"], JSON.stringify(repositoryRuleset));
   if (result.exitCode !== 0) throw new RulesetError(2, `GitHub ruleset apply failed: ${message(result.output)}`);
   const applied = await read(gh, existing?.id ?? parseRulesets(`[${result.output}]`)[0]?.id ?? 0);
-  if (!conforms(applied)) throw new RulesetError(2, "GitHub ruleset read-back differs from mandem-repository-quality");
+  const left = differences(applied);
+  if (left.length > 0) throw new RulesetError(2, differenceMessage("GitHub ruleset read-back differs from mandem-repository-quality", left));
   return { id: applied.id, changed: true };
 }
 

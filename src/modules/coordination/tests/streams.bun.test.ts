@@ -16,6 +16,7 @@ function fixture() {
   const wakes: string[][] = [];
   const options = { databasePath, port: 0, now: () => new Date(time),
     herdr: { parentPaneId: "w1:p0", runAsync: async (args: string[]) => {
+      if (args[0] === "status") return { running: true, compatible: true };
       if (args[0] === "pane") return { result: { panes: [] } };
       if (args[1] === "list") {
         return { result: { agents: Object.entries(states).map(([name, agent_status]) => ({ name, agent_status, pane_id: `w1:p-${name}`, workspace_id: "w1" })) } };

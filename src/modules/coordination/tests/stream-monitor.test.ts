@@ -62,3 +62,14 @@ it("reports activity failures while continuing durable need routing", async () =
   const f = streamFixture(); f.addSession("engineer", "engineer", "issue:55"); f.addSession("comm", "communicator"); f.addStop(need()); f.failActivity();
   const report = await f.monitor.check(); expect(report.diagnostics).toContain("Herdr unavailable"); expect(report.needs).toMatchObject([{ delivery: "routed", owner: "comm" }]);
 });
+
+it("does not call a claimed session missing while Herdr cannot be read, but still reports a claim on the wrong stream", async () => {
+  const f = streamFixture(); f.addSession("engineer", "engineer", "issue:55", "working"); await f.monitor.claim({ stream: "issue:55", session: "engineer" });
+  await f.monitor.claim({ stream: "issue:56", session: "engineer" });
+  f.failActivity();
+  const report = await f.monitor.check();
+  expect(report.diagnostics.join(" ")).toContain("Herdr unavailable");
+  expect(report.diagnostics.join(" ")).not.toContain("Herdr state missing");
+  expect(report.claims).toMatchObject([{ stream: "issue:56", reason: "Claim does not match registered stream" }]);
+  expect(report.stalled).toEqual([]);
+});

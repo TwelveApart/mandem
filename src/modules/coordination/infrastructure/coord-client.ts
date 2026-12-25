@@ -26,6 +26,10 @@ function checkedFetch(opts?: ClaimNextIdOptions): typeof fetch {
  }) as typeof fetch;
 }
 type CoordServiceHealthOptions = ClaimNextIdOptions;
+/**
+ * True only when the service answers `ok: true`. A service whose Herdr is away answers 503 with `ok: false`, so this is
+ * false for it although the service is running: do not use it to decide whether to start a second service.
+ */
 export async function isCoordServiceHealthy(opts?: CoordServiceHealthOptions): Promise<boolean> {
   const baseUrl = opts?.baseUrl ?? resolveDefaultCoordServiceUrl();
   const fetchImpl = opts?.fetchImpl ?? fetch;

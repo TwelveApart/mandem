@@ -22,10 +22,12 @@ export function createStreamMonitor(options: { sessions: StreamDirectory; store:
     const sessions = await options.sessions.list();
     const stops = await options.store.listStops();
     let server: LiveServer = { agents: [], owned: {} };
+    /** False when Herdr could not be read: an unreadable Herdr says nothing about whether a session is live. */
+    let listed = true;
     try {
       if (!options.activity) throw new Error("Herdr activity is unavailable; enable Herdr in the server pane");
       server = await options.activity.read();
-    } catch (error) { report.diagnostics.push(error instanceof Error ? error.message : String(error)); }
+    } catch (error) { listed = false; report.diagnostics.push(error instanceof Error ? error.message : String(error)); }
     function state(session: StreamSession): SessionState {
       const match = matchLiveAgent(server.agents, session, server.owned);
       if (match.kind === "ambiguous") return { kind: "ambiguous" };
@@ -56,7 +58,8 @@ export function createStreamMonitor(options: { sessions: StreamDirectory; store:
     }
     for (const session of sessions) {
       const binding = session.binding;
-      if (!binding) continue;
+      // With Herdr unreadable no session can be judged: one diagnostic says so, and none says "missing" per session.
+      if (!binding || !listed) continue;
       const live = state(session);
       if (live.kind !== "working" && live.kind !== "idle" && live.kind !== "done") {
         report.diagnostics.push(`${binding.stream}/${binding.session}: Herdr state ${live.kind}${live.kind === "unknown" ? ` (${live.raw})` : ""}`); continue;
@@ -78,7 +81,7 @@ export function createStreamMonitor(options: { sessions: StreamDirectory; store:
     for (const claim of await options.store.claims()) {
       const session = sessions.find(row => row.session === claim.session);
       const live: SessionState = session ? state(session) : { kind: "unregistered" };
-      if (session?.binding?.stream !== claim.stream || live.kind !== "working") report.claims.push({ ...claim, state: live.kind,
+      if (session?.binding?.stream !== claim.stream || (listed && live.kind !== "working")) report.claims.push({ ...claim, state: live.kind,
         reason: session?.binding?.stream !== claim.stream ? "Claim does not match registered stream" : "Claimed session is not live and working" });
     }
     return report;
